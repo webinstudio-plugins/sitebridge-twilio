@@ -1,0 +1,17 @@
+{
+  "name": "sitebridge-twilio",
+  "version": "1.0.0",
+  "description": "SiteBridge — Real-Time Hands-Free Field Incident & Dispatch Voice Coordinator powered by Twilio Conversation Relay",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT"
+}
