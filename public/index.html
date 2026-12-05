@@ -54,7 +54,6 @@
       <div><dt>Active calls</dt><dd id="active-count">—</dd></div>
       <div><dt>Open SEV-1/2</dt><dd id="urgent-count">—</dd></div>
       <div><dt>Escalations dispatched</dt><dd id="page-count">—</dd></div>
-      <div title="Interruptions reported for calls visible to this board"><dt>Barge-ins handled</dt><dd id="barge-count">—</dd></div>
       <div title="Connection to the SiteBridge Conversation Relay server"><dt>Twilio relay status</dt><dd class="relay-state"><i class="dot"></i><span id="relay-status">Connecting</span></dd></div>
     </dl>
     <div class="workspace">
@@ -65,6 +64,7 @@
           <div class="list-head"><span>Incident / site</span><span>Status</span></div>
           <div id="incidents"><p class="empty">Loading incidents…</p></div>
           <div class="sheet-foot"><span id="ledger-count">Awaiting snapshot</span><span class="status-line"><i class="dot"></i><span id="feed-status">Connecting</span></span></div>
+          <div class="handoff"><strong>Export incident handoff</strong><div><button id="copy-handoff" class="secondary">Copy Markdown</button> <button id="download-handoff" class="secondary">Download JSON</button></div><p id="export-note" class="note" role="status"></p></div>
         </section>
         <section class="sheet" id="reference">
           <div class="sheet-head"><div class="title"><i data-icon="book"></i><h2>Field reference</h2></div></div>
@@ -76,14 +76,23 @@
         <section class="sheet" id="simulator">
           <div class="sheet-head"><div class="title"><i data-icon="wave"></i><h2>Voice console</h2></div><span id="call-state" class="call-state">Standby</span></div>
           <div class="console-body">
-            <div class="channel"><span class="eyebrow">Conversation Relay</span><i data-icon="radio"></i></div>
+            <div class="channel"><span class="eyebrow">Relay telemetry</span><span id="turn-state" class="turn-state" aria-label="Live turn state">Connecting</span></div>
+            <dl class="relay-metrics" aria-label="Relay performance">
+              <div><dt>TTFT ms</dt><dd id="ttft">—</dd></div>
+              <div><dt>Barge-in abort ms</dt><dd id="abort-ms">—</dd></div>
+              <div><dt>Barge-ins</dt><dd id="barge-count">—</dd></div>
+              <div><dt>Tool calls</dt><dd id="tool-count">—</dd></div>
+            </dl>
             <div id="transcript" class="transcript" tabindex="0" aria-label="Simulated call transcript"><div class="idle"><strong>Channel idle</strong><span>Start a simulated call to open the field line.</span></div></div>
             <div class="call-actions"><button class="primary" id="call"><i data-icon="phone"></i><span>Start Simulated Call</span></button><label class="readout"><input type="checkbox" id="readout"><span class="switch"></span>Voice readout</label></div>
             <div id="session-meta" class="meta mono" hidden></div>
             <form id="utterance-form" class="utterance"><button type="button" id="mic" aria-label="Start microphone" title="Start microphone" disabled><i data-icon="mic"></i></button><input id="utterance" aria-label="Field utterance" placeholder="Type a field update…" autocomplete="off" disabled><button id="send" aria-label="Send utterance" title="Send utterance" disabled><i data-icon="arrow"></i></button></form>
             <p id="voice-note" class="note" role="status"></p>
             <div class="eyebrow preset-head">Field call presets</div><div id="presets" class="presets"></div>
-            <div class="key-controls"><button id="interrupt" disabled><i data-icon="interrupt"></i>Interrupt Mid-Speech</button><button data-digit="1" disabled aria-label="Press 1: Priority Page"><kbd>1</kbd> Priority page</button><button data-digit="0" disabled aria-label="Press 0: Status Readout"><kbd>0</kbd> Status readout</button></div>
+            <details class="more-prompts"><summary>Dispatch shortcuts</summary><div id="shortcuts" class="presets"></div></details>
+            <div class="eyebrow preset-head">DTMF keypad</div>
+            <div class="key-controls"><button data-digit="1" disabled><kbd>1</kbd> Priority escalation</button><button data-digit="0" disabled><kbd>0</kbd> Active readout</button><button data-digit="9" disabled><kbd>9</kbd> Safety hold</button></div>
+            <button id="interrupt" disabled><i data-icon="interrupt"></i>Simulate barge-in interrupt</button>
           </div>
         </section>
         <section id="live-lines" class="sheet" hidden><div class="sheet-head"><div class="title"><i data-icon="radio"></i><h2>Live call monitor</h2></div></div><div id="lines"></div></section>

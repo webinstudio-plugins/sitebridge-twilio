@@ -6,9 +6,13 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { IncidentStore } from "./incident-store.mjs";
 import { ConversationRelaySession, buildConversationRelayTwiml } from "./conversation-relay.mjs";
+import { resolveProvider } from "./llm.mjs";
+import { verifyTwilioSignature } from "./twilio-security.mjs";
+import { buildHandoff } from "./handoff.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
+const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -34,11 +38,18 @@ function readBody(req) {
   });
 }
 
-export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787), publicDomain = process.env.PUBLIC_DOMAIN || "" } = {}) {
+export function createSiteBridgeServer({ env = process.env, port = Number(env.PORT || 8787),
+  publicDomain = env.PUBLIC_DOMAIN || env.RENDER_EXTERNAL_HOSTNAME || "", llmProvider } = {}) {
   const store = new IncidentStore();
   const opsClients = new Set();
+  const provider = resolveProvider(env);
+  const twilioConfigured = Boolean(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_PHONE_NUMBER);
+  const loopback = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/?$/i;
+  const defaultScheme = loopback.test(publicDomain) ? "http://" : "https://";
+  const externalOrigin = publicDomain ? new URL(publicDomain.includes("://") ? publicDomain : defaultScheme + publicDomain) : null;
 
   store.subscribe((evt) => {
+    if (!opsClients.size) return;
     const msg = JSON.stringify({ type: "EVENT", event: evt, snapshot: store.snapshot() });
     for (const c of opsClients) {
       if (c.readyState === 1) c.send(msg);
@@ -46,16 +57,32 @@ export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787)
   });
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const url = new URL(req.url || "/", "http://localhost");
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
     if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
 
     // 1. Twilio Voice Webhook -> Conversation Relay TwiML
     if (url.pathname === "/twiml") {
-      const domain = publicDomain || req.headers["x-forwarded-host"] || req.headers.host || `localhost:${port}`;
-      const proto = domain.startsWith("localhost") || domain.startsWith("127.0.0.1") ? "ws" : "wss";
-      const wsUrl = `${proto}://${domain.replace(/^https?:\/\//, "")}/ws`;
+      if (!["GET", "POST"].includes(req.method)) { res.writeHead(405, { Allow: "GET, POST" }).end(); return; }
+      const domain = externalOrigin?.host || req.headers["x-forwarded-host"] || req.headers.host || `localhost:${port}`;
+      const local = loopback.test(domain);
+      const https = externalOrigin ? externalOrigin.protocol === "https:" :
+        (req.headers["x-forwarded-proto"] ? req.headers["x-forwarded-proto"] === "https" : !local);
+      if (env.TWILIO_AUTH_TOKEN && env.SKIP_TWILIO_SIGNATURE !== "true") {
+        let valid = false;
+        try {
+          const origin = externalOrigin || new URL((https ? "https://" : "http://") + domain);
+          // Twilio omits ports on HTTPS Voice callbacks. Keep the raw path/query encoding.
+          const signedUrl = origin.protocol + "//" + (https ? origin.hostname : origin.host) + req.url;
+          const body = req.method === "POST" ? await readBody(req) : "";
+          if (!body || req.headers["content-type"]?.split(";")[0].trim() === "application/x-www-form-urlencoded") {
+            valid = verifyTwilioSignature(env.TWILIO_AUTH_TOKEN, req.headers["x-twilio-signature"], signedUrl, new URLSearchParams(body));
+          }
+        } catch { /* Invalid public origin or unreadable request body. */ }
+        if (!valid) { res.writeHead(403, { "Content-Type": "text/plain" }).end("Invalid Twilio signature."); return; }
+      }
+      const wsUrl = `${https ? "wss" : "ws"}://${domain}/ws`;
       const xml = buildConversationRelayTwiml({
         wsUrl,
         welcomeGreeting: "SiteBridge incident command online. Tell me the site and what happened, or ask for a field runbook. You can interrupt me anytime."
@@ -70,9 +97,9 @@ export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787)
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({
         ok: true,
-        twilioConfigured: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER),
-        llmConfigured: Boolean(process.env.OPENAI_API_KEY || process.env.LLM_API_KEY),
-        phoneNumber: process.env.TWILIO_PHONE_NUMBER || null,
+        twilioConfigured,
+        llmConfigured: Boolean(provider.key),
+        phoneNumber: env.TWILIO_PHONE_NUMBER || null,
         ...store.snapshot()
       }));
       return;
@@ -88,10 +115,10 @@ export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787)
           res.end(JSON.stringify({ ok: false, error: "Provide an E.164 phone number (e.g. +14155550199)." }));
           return;
         }
-        const sid = process.env.TWILIO_ACCOUNT_SID;
-        const token = process.env.TWILIO_AUTH_TOKEN;
-        const from = process.env.TWILIO_PHONE_NUMBER;
-        const domain = publicDomain || req.headers["x-forwarded-host"] || req.headers.host;
+        const sid = env.TWILIO_ACCOUNT_SID;
+        const token = env.TWILIO_AUTH_TOKEN;
+        const from = env.TWILIO_PHONE_NUMBER;
+        const domain = externalOrigin?.host || req.headers["x-forwarded-host"] || req.headers.host;
         if (!sid || !token || !from || !domain) {
           res.writeHead(503, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: false, error: "Twilio outbound credentials or PUBLIC_DOMAIN not configured on this instance. Use the live WebSocket Voice Simulator below." }));
@@ -116,9 +143,16 @@ export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787)
     }
 
     // 4. Health check
-    if (url.pathname === "/health") {
+    if (url.pathname === "/health" || (url.pathname === "/api/health" && req.method === "GET")) {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "sitebridge-twilio", activeCalls: store.activeCalls.size }));
+      res.end(JSON.stringify({ ok: true, service: "sitebridge-twilio", version, uptimeSec: Math.floor(process.uptime()),
+        activeCalls: store.activeCalls.size, twilioConfigured, llmProvider: provider.name }));
+      return;
+    }
+
+    if (url.pathname === "/api/handoff" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(buildHandoff(store)));
       return;
     }
 
@@ -136,7 +170,7 @@ export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787)
     res.end(JSON.stringify({ ok: false, error: "Not found" }));
   });
 
-  const wssRelay = new WebSocketServer({ noServer: true });
+  const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 128_000 });
   const wssOps = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (req, socket, head) => {
@@ -151,13 +185,15 @@ export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787)
   });
 
   wssRelay.on("connection", (ws) => {
-    const session = new ConversationRelaySession({ ws, store });
-    ws.on("message", (data) => { void session.handleMessage(data); });
+    const session = new ConversationRelaySession({ ws, store, provider, llmProvider });
+    ws.on("message", (data) => { session.handleMessage(data).catch(() => ws.close(1011, "Relay error")); });
+    ws.on("error", () => ws.terminate());
     ws.on("close", () => session.close());
   });
 
   wssOps.on("connection", (ws) => {
     opsClients.add(ws);
+    ws.on("error", () => ws.terminate());
     ws.send(JSON.stringify({ type: "SNAPSHOT", snapshot: store.snapshot() }));
     ws.on("close", () => opsClients.delete(ws));
   });
@@ -166,6 +202,7 @@ export function createSiteBridgeServer({ port = Number(process.env.PORT || 8787)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (fs.existsSync(".env")) process.loadEnvFile(".env");
   const port = Number(process.env.PORT || 8787);
   const { server } = createSiteBridgeServer({ port });
   server.listen(port, "0.0.0.0", () => {

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: sitebridge-twilio
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    numInstances: 1
+    envVars:
+      - key: PORT
+        value: "8787"

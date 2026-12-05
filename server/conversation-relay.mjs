@@ -1,6 +1,4 @@
-// Twilio Conversation Relay WebSocket protocol handler with real token streaming,
-// AbortController barge-in interruption repair, DTMF shortcuts, structured tool calling,
-// OpenAI / Gemini / Anthropic pluggable LLM support, and deterministic fallback engine.
+import { resolveProvider, streamCompletion } from "./llm.mjs";
 
 export const VOICE_SYSTEM_PROMPT = `You are SiteBridge, a calm, concise hands-free voice incident coordinator for field technicians and on-call engineers speaking over a live Twilio phone call.
 Rules for spoken voice clarity:
@@ -92,13 +90,15 @@ export function buildConversationRelayTwiml({ wsUrl, welcomeGreeting, voice = "e
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
-    <ConversationRelay url="${esc(wsUrl)}" welcomeGreeting="${esc(welcomeGreeting)}" language="${esc(language)}" voice="${esc(voice)}" interruptible="true" dtmfDetection="true" />
+    <ConversationRelay url="${esc(wsUrl)}" welcomeGreeting="${esc(welcomeGreeting)}" language="${esc(language)}" voice="${esc(voice)}" ttsProvider="Google" interruptible="true" dtmfDetection="true" />
   </Connect>
 </Response>`;
 }
 
 export function sanitizeForVoice(text) {
   return String(text || "")
+    .replace(/!?\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/^\s*[-+]\s+/gm, "")
     .replace(/[*_`#>]/g, "")
     .replace(/\bSEV-1\b/gi, "severity one")
     .replace(/\bSEV-2\b/gi, "severity two")
@@ -108,202 +108,189 @@ export function sanitizeForVoice(text) {
 }
 
 export class ConversationRelaySession {
-  constructor({ ws, store, llmProvider = null }) {
+  constructor({ ws, store, llmProvider = null, provider = resolveProvider() }) {
     this.ws = ws;
     this.store = store;
+    this.provider = provider;
     this.llmProvider = llmProvider;
     this.callSid = null;
-    this.caller = null;
     this.history = [];
     this.activeAbort = null;
-    this.lastSpokenBuffer = "";
+    this.turn = null;
+    this.incidentId = null;
   }
 
-  sendJson(obj) {
-    if (this.ws.readyState === 1) {
-      this.ws.send(JSON.stringify(obj));
-    }
-  }
-
-  async streamSpeech(text, signal) {
-    const clean = sanitizeForVoice(text);
-    this.lastSpokenBuffer = "";
-    const words = clean.split(" ").filter(Boolean);
-    for (let i = 0; i < words.length; i++) {
-      if (signal?.aborted) return false;
-      const chunk = (i === 0 ? "" : " ") + words[i];
-      this.lastSpokenBuffer += chunk;
-      this.sendJson({ type: "text", token: chunk, last: false });
-      await new Promise((r) => setTimeout(r, 8));
-    }
-    if (signal?.aborted) return false;
-    this.sendJson({ type: "text", token: "", last: true });
+  sendJson(frame) {
+    if (this.ws.readyState !== 1) return false;
+    this.ws.send(JSON.stringify(frame));
     return true;
   }
 
+  speak(chunk, turn) {
+    if (turn.controller.signal.aborted) return;
+    const clean = sanitizeForVoice(chunk);
+    if (!clean) return;
+    const token = (turn.spoken ? " " : "") + clean;
+    if (!this.sendJson({ type: "text", token, last: false })) return;
+    if (!turn.spoken) {
+      turn.ttft = performance.now() - turn.start;
+      this.store.measure(this.callSid, "SPEAKING", { lastTtftMs: turn.ttft });
+    }
+    turn.spoken += token;
+  }
+
+  async streamSpeech(text, turn) {
+    for (const word of sanitizeForVoice(text).split(" ")) {
+      if (turn.controller.signal.aborted) return;
+      this.speak(word, turn);
+      await new Promise(resolve => setTimeout(resolve, 8));
+    }
+  }
+
+  activeIncident() {
+    if (this.incidentId) return this.store.incidents.find(i => i.id === this.incidentId);
+    return this.store.incidents.find(i => !["RESOLVED", "MITIGATED"].includes(i.status));
+  }
+
   executeTool(name, args) {
+    this.store.measure(this.callSid, "TOOL_RUNNING", { increment: "toolCallCount" });
     this.store.emit("TOOL_CALL", { callSid: this.callSid, tool: name, args });
     let result;
     if (name === "log_incident") {
       result = { ok: true, incident: this.store.logIncident({ ...args, caller: this.caller, callSid: this.callSid }) };
     } else if (name === "lookup_runbook") {
-      result = this.store.lookupRunbook(args);
+      result = this.store.lookupRunbook(args, this.callSid);
     } else if (name === "update_incident") {
       result = this.store.updateIncident(args);
     } else if (name === "dispatch_escalation") {
       result = this.store.dispatchEscalation(args);
     } else if (name === "list_active_incidents") {
       result = { ok: true, incidents: this.store.getActiveIncidents() };
+    } else if (name === "verify_safety_hold") {
+      result = this.store.verifySafetyHold(this.activeIncident(), this.callSid);
     } else {
-      result = { ok: false, reason: `Unknown tool: ${name}` };
+      result = { ok: false, reason: "Unknown tool: " + name };
     }
+    this.incidentId = result.incident?.id || result.dispatch?.incidentId || this.incidentId;
     this.store.emit("TOOL_RESULT", { callSid: this.callSid, tool: name, result });
+    this.store.measure(this.callSid, this.turn?.spoken ? "SPEAKING" : "THINKING");
     return result;
   }
 
+  interrupt(msg, received) {
+    const turn = this.turn;
+    turn?.controller.abort();
+    this.activeAbort = null;
+    const heard = String(msg.utteranceUntilInterrupt ?? turn?.spoken ?? "").trim();
+    if (turn) {
+      // Twilio can interrupt buffered playback after the final token was sent.
+      this.history.length = turn.historyStart;
+      if (heard) this.history.push({ role: "assistant", content: heard + " [interrupted by caller]" });
+    }
+    const lastBargeInAbortMs = performance.now() - received;
+    if (turn?.entry) {
+      turn.entry.text = sanitizeForVoice(heard);
+      turn.entry.interrupted = true;
+    } else if (heard) {
+      this.store.appendTranscript(this.callSid, "agent", sanitizeForVoice(heard), { interrupted: true });
+    }
+    this.turn = null;
+    this.store.measure(this.callSid, "BARGE_IN_ABORTED", { increment: "bargeInCount", lastBargeInAbortMs });
+    this.store.recordBargeIn(this.callSid, heard);
+  }
+
+  keypadReply(digit) {
+    if (digit === "1") {
+      const res = this.executeTool("dispatch_escalation", { incidentId: this.activeIncident()?.id,
+        specialty: "software", message: "Keypad priority one escalation triggered on call " + this.callSid });
+      return `Priority keypad alert received. I have paged ${res.dispatch.to} on ${res.dispatch.incidentId}.`;
+    }
+    if (digit === "9") {
+      const res = this.executeTool("verify_safety_hold", {});
+      return res.ok ? `Safety hold verified for incident ${res.incidentId}.` : "There is no active incident to confirm.";
+    }
+    const { incidents } = this.executeTool("list_active_incidents", {});
+    return `There are currently ${incidents.length} active incidents on the board. The top item is ${incidents[0]?.id || "none"}, ${incidents[0]?.title || "all clear"}.`;
+  }
+
   async handleMessage(raw) {
+    const received = performance.now();
     let msg;
-    try {
-      msg = typeof raw === "string" ? JSON.parse(raw) : JSON.parse(raw.toString("utf8"));
-    } catch {
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "setup") {
+      if (this.callSid) return;
+      const sid = String(msg.callSid || crypto.randomUUID());
+      if (this.store.activeCalls.has(sid)) { this.ws.close(1008, "Call already connected"); return; }
+      this.callSid = sid;
+      this.caller = msg.from || "unknown";
+      this.store.registerCall({ callSid: sid, from: this.caller, to: msg.to,
+        mode: msg.customParameters?.mode || "twilio-conversation-relay" });
       return;
     }
+    if (!this.callSid) return;
+    if (msg.type === "interrupt") return this.interrupt(msg, received);
+    const digit = String(msg.digit ?? "");
+    if (msg.type === "dtmf") {
+      this.store.emit("DTMF", { callSid: this.callSid, digit });
+      if (!["0", "1", "9"].includes(digit)) return;
+    } else if (msg.type === "prompt") {
+      const utterance = String(msg.voicePrompt || "").trim();
+      if (!utterance || msg.last === false) return;
+      this.store.appendTranscript(this.callSid, "caller", utterance);
+      this.history.push({ role: "user", content: utterance });
+    } else return;
 
-    switch (msg.type) {
-      case "setup": {
-        this.callSid = msg.callSid || `CA_${Date.now()}`;
-        this.caller = msg.from || "unknown";
-        this.store.registerCall({
-          callSid: this.callSid,
-          from: this.caller,
-          to: msg.to,
-          mode: msg.customParameters?.mode || "twilio-conversation-relay"
-        });
-        break;
+    this.activeAbort?.abort();
+    const controller = new AbortController();
+    const turn = { start: received, controller, spoken: "", historyStart: this.history.length };
+    this.turn = turn;
+    this.activeAbort = controller;
+    this.store.measure(this.callSid, "THINKING", { increment: "totalTurns" });
+    try {
+      if (msg.type === "dtmf") await this.streamSpeech(this.keypadReply(digit), turn);
+      else await this.generateReply(msg.voicePrompt, turn);
+    } catch {
+      if (controller.signal.aborted) return;
+      await this.streamSpeech("I hit a temporary backend snag. Please repeat your last site update or press one to page the on-call commander.", turn);
+    } finally {
+      if (!controller.signal.aborted && this.activeAbort === controller) {
+        this.sendJson({ type: "text", token: "", last: true });
+        this.history.push({ role: "assistant", content: turn.spoken });
+        turn.entry = this.store.appendTranscript(this.callSid, "agent", turn.spoken, { latencyMs: turn.ttft });
+        this.activeAbort = null;
+        this.store.measure(this.callSid, "LISTENING");
       }
-
-      case "interrupt": {
-        if (this.activeAbort) {
-          this.activeAbort.abort();
-          this.activeAbort = null;
-        }
-        const heard = String(msg.utteranceUntilInterrupt || this.lastSpokenBuffer || "").trim();
-        this.store.recordBargeIn(this.callSid, heard);
-        // Repair conversation history cleanly at the exact interruption boundary
-        if (heard) {
-          const last = this.history[this.history.length - 1];
-          if (last && last.role === "assistant") {
-            last.content = heard + " [interrupted by caller]";
-          } else {
-            this.history.push({ role: "assistant", content: heard + " [interrupted by caller]" });
-          }
-        }
-        break;
-      }
-
-      case "dtmf": {
-        const digit = String(msg.digit || "");
-        this.store.emit("DTMF", { callSid: this.callSid, digit });
-        if (digit === "1") {
-          const latest = this.store.incidents[0];
-          const res = this.executeTool("dispatch_escalation", {
-            incidentId: latest?.id,
-            specialty: "software",
-            message: `Keypad priority one escalation triggered on call ${this.callSid}`
-          });
-          await this.replyWithText(`Priority keypad alert received. I have paged ${res.dispatch.to} on ${res.dispatch.incidentId}.`);
-        } else if (digit === "0") {
-          const items = this.store.getActiveIncidents();
-          await this.replyWithText(`There are currently ${items.length} active incidents on the board. The top item is ${items[0]?.id || "none"}, ${items[0]?.title || "all clear"}.`);
-        }
-        break;
-      }
-
-      case "prompt": {
-        const utterance = String(msg.voicePrompt || "").trim();
-        if (!utterance) break;
-        const t0 = Date.now();
-        this.store.appendTranscript(this.callSid, "caller", utterance);
-        this.history.push({ role: "user", content: utterance });
-
-        if (this.activeAbort) this.activeAbort.abort();
-        const ac = new AbortController();
-        this.activeAbort = ac;
-
-        try {
-          const reply = await this.generateReply(utterance, ac.signal);
-          if (ac.signal.aborted) break;
-          const latencyMs = Date.now() - t0;
-          const completed = await this.streamSpeech(reply, ac.signal);
-          if (completed) {
-            this.history.push({ role: "assistant", content: reply });
-            this.store.appendTranscript(this.callSid, "agent", sanitizeForVoice(reply), { latencyMs });
-          }
-        } catch (err) {
-          if (!ac.signal.aborted) {
-            const fallback = "I hit a temporary backend snag. Please repeat your last site update or press one to page the on-call commander.";
-            await this.streamSpeech(fallback, ac.signal);
-            this.store.appendTranscript(this.callSid, "agent", fallback, { error: err.message });
-          }
-        } finally {
-          if (this.activeAbort === ac) this.activeAbort = null;
-        }
-        break;
-      }
-
-      default:
-        break;
     }
   }
 
-  async replyWithText(text) {
-    if (this.activeAbort) this.activeAbort.abort();
-    const ac = new AbortController();
-    this.activeAbort = ac;
-    const completed = await this.streamSpeech(text, ac.signal);
-    if (completed) {
-      this.history.push({ role: "assistant", content: text });
-      this.store.appendTranscript(this.callSid, "agent", sanitizeForVoice(text));
-    }
-    if (this.activeAbort === ac) this.activeAbort = null;
-  }
-
-  async generateReply(utterance, signal) {
-    // 1. Live OpenAI-compatible LLM with native tool-calling when API key is configured
-    const apiKey = process.env.OPENAI_API_KEY || process.env.LLM_API_KEY;
-    const baseUrl = (process.env.LLM_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
-    const model = process.env.LLM_MODEL || "gpt-4o-mini";
-
+  async generateReply(utterance, turn) {
+    const signal = turn.controller.signal;
+    const executeTool = (name, args) => {
+      signal.throwIfAborted();
+      if (!TOOL_DEFS.some(tool => tool.function.name === name)) return { ok: false, reason: "Unavailable model tool." };
+      return this.executeTool(name, args);
+    };
     if (this.llmProvider) {
-      return await this.llmProvider({ history: this.history, executeTool: (n, a) => this.executeTool(n, a), signal });
+      const reply = await this.llmProvider({ history: this.history.slice(), executeTool, signal });
+      return this.streamSpeech(reply, turn);
     }
+    if (!this.provider.key) return this.streamSpeech(this.deterministicDispatch(utterance), turn);
 
-    if (apiKey) {
-      const messages = [{ role: "system", content: VOICE_SYSTEM_PROMPT }, ...this.history.slice(-14)];
-      for (let step = 0; step < 4; step++) {
-        const r = await fetch(`${baseUrl}/chat/completions`, {
-          method: "POST",
-          signal,
-          headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ model, messages, tools: TOOL_DEFS, tool_choice: "auto", temperature: 0.2 })
-        });
-        if (!r.ok) throw new Error(`LLM HTTP ${r.status}`);
-        const data = await r.json();
-        const msg = data.choices?.[0]?.message;
-        if (!msg) throw new Error("Empty LLM response");
-        messages.push(msg);
-        if (!msg.tool_calls?.length) return msg.content || "Copy that. Standing by.";
-        for (const tc of msg.tool_calls) {
-          const parsed = JSON.parse(tc.function.arguments || "{}");
-          const out = this.executeTool(tc.function.name, parsed);
-          messages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(out) });
-        }
+    // Keep an unfinished word across deltas so a split severity code is spoken correctly.
+    let pending = "";
+    await streamCompletion({
+      provider: this.provider, messages: [{ role: "system", content: VOICE_SYSTEM_PROMPT }, ...this.history.slice(-14)],
+      tools: TOOL_DEFS, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), executeTool,
+      onText: delta => {
+        pending += delta;
+        const tail = pending.match(/\S*$/)[0];
+        const ready = pending.slice(0, pending.length - tail.length);
+        this.speak(ready, turn);
+        pending = tail;
       }
-      return "Updates logged on the command board. Anything else on site?";
-    }
-
-    // 2. Deterministic low-latency local incident coordinator fallback (zero API key required for local testing)
-    return this.deterministicDispatch(utterance);
+    });
+    this.speak(pending, turn);
   }
 
   deterministicDispatch(utterance) {
@@ -333,7 +320,7 @@ export class ConversationRelaySession {
     if (/page|escalate|dispatch|call out|backup|notify/.test(q)) {
       const idMatch = utterance.match(/INC[-\s]?(\d+)/i);
       const res = this.executeTool("dispatch_escalation", {
-        incidentId: idMatch ? `INC-${idMatch[1]}` : this.store.incidents[0]?.id,
+        incidentId: idMatch ? `INC-${idMatch[1]}` : this.activeIncident()?.id,
         specialty,
         message: utterance
       });
@@ -344,7 +331,7 @@ export class ConversationRelaySession {
       const idMatch = utterance.match(/INC[-\s]?(\d+)/i);
       const status = /mitigated/.test(q) ? "MITIGATED" : "RESOLVED";
       const res = this.executeTool("update_incident", {
-        incidentId: idMatch ? `INC-${idMatch[1]}` : this.store.incidents[0]?.id,
+        incidentId: idMatch ? `INC-${idMatch[1]}` : this.activeIncident()?.id,
         status,
         note: utterance
       });

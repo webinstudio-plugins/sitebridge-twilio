@@ -31,13 +31,24 @@ const icon = (name, cls = "") => '<svg class="icon '+cls+'" aria-hidden="true" v
 document.querySelectorAll("[data-icon]").forEach(el => el.outerHTML = icon(el.dataset.icon));
 
 const presets = [
+  ["power", "Substation breaker arc-flash · SEV-1", "SEV-1 breaker arc-flash at Harbor Substation 7, crew standing clear."],
+  ["network", "Fiber vault cut · SEV-1", "SEV-1 fiber cut at North Tower Vault, primary uplink severed."],
+  ["cooling", "Data center chiller failure · SEV-2", "SEV-2 chiller failure at East Data Center, cold aisle temperature rising."],
+  ["software", "Checkout API cascade · SEV-1", "SEV-1 checkout API cascade at West Payments, customers seeing 503 errors."],
   ["power", "Log breaker outage", "Critical breaker outage at Harbor Substation 7, generator frequency dropping"],
   ["book", "Read runbook", "Read me the substation transfer switch runbook steps"],
   ["bell", "Page specialist", "Page the power specialist immediately for Harbor Substation 7"],
   ["check", "Mark mitigated", "Breaker bypass is stable, mark incident mitigated"]
 ];
-$("presets").innerHTML = presets.map(([symbol, label, phrase], i) =>
-  '<button disabled data-preset="'+i+'" title="'+esc(phrase)+'">'+icon(symbol)+label+'</button>').join("");
+presets.forEach(([symbol, label, phrase], i) => {
+  const button = document.createElement("button");
+  button.disabled = true;
+  button.dataset.preset = i;
+  button.title = phrase;
+  button.innerHTML = icon(symbol) + esc(label);
+  button.onclick = () => promptCall(phrase);
+  $(i < 4 ? "presets" : "shortcuts").append(button);
+});
 
 // Snapshots expose the reference index. The verified procedures below mirror the
 // store's four runbooks. A live lookup result supersedes its local procedure.
@@ -84,7 +95,6 @@ let snapshot;
 let referenceView = "books";
 let recentBook, recentPerson;
 let configured = null, placingCall = false;
-const bargeTotals = new Map();
 const eventIds = new Set();
 const traces = [];
 let traceView = "trace", traceFrame = 0;
@@ -121,8 +131,6 @@ function observe(event) {
   eventIds.add(event.id);
   if (eventIds.size > 120) eventIds.delete(eventIds.values().next().value);
   const p = event.payload;
-  if (event.type === "BARGE_IN") bargeTotals.set(p.callSid, (bargeTotals.get(p.callSid) || 0) + 1);
-  if (event.type === "CALL_ENDED") bargeTotals.set(p.callSid, p.bargeIns);
   if (event.type === "RUNBOOK_LOOKUP") recentBook = p.runbookId;
   if (event.type === "ESCALATION_DISPATCHED") recentPerson = p.to;
   if (event.type === "TOOL_RESULT" && p.result?.runbook) procedures[p.result.runbook.id] = p.result.runbook;
@@ -208,11 +216,17 @@ function showSnapshot(data) {
   snapshot = data;
   [...data.recentEvents].reverse().forEach(observe);
   const live = data.activeCalls.filter(c => c.status === "LIVE");
-  for (const call of live) bargeTotals.set(call.callSid, call.bargeIns);
   $("active-count").textContent = live.length;
   $("urgent-count").textContent = data.incidents.filter(i => ["SEV-1","SEV-2"].includes(i.severity) && !["RESOLVED","MITIGATED"].includes(i.status)).length;
   $("page-count").textContent = data.incidents.reduce((total,i)=>total+i.escalations.length,0);
-  $("barge-count").textContent = [...bargeTotals.values()].reduce((sum,n)=>sum+n,0);
+  const metrics = data.telemetry;
+  const displayMs = value => value == null ? "—" : value.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  $("ttft").textContent = displayMs(metrics.lastTtftMs);
+  $("abort-ms").textContent = displayMs(metrics.lastBargeInAbortMs);
+  $("barge-count").textContent = metrics.bargeInCount;
+  $("tool-count").textContent = metrics.toolCallCount;
+  $("turn-state").textContent = metrics.turnState.replaceAll("_", " ");
+  $("turn-state").dataset.state = metrics.turnState;
   renderLedger();
   renderReferences();
   const remote = live.filter(c => c.callSid !== sessionId);
@@ -299,7 +313,7 @@ function controls() {
   $("utterance").disabled = !live || busy;
   $("send").disabled = !live || busy;
   $("mic").disabled = !live || busy || !recognitionType;
-  $("interrupt").disabled = !live || !(reply?.streaming || reply?.audioPending);
+  $("interrupt").disabled = !live || !(waiting || reply?.streaming || reply?.audioPending);
   document.querySelectorAll("[data-preset],[data-digit]").forEach(btn=>btn.disabled = !live || busy);
 }
 function sendFrame(frame) {
@@ -354,15 +368,16 @@ function enqueueSpeech(turn, final) {
   synth.speak(speech);
 }
 function interrupt() {
-  if (!isLive() || !(reply?.streaming || reply?.audioPending)) return;
-  const heard = reply.audioPending && reply.heard ? reply.text.slice(0,reply.heard) : reply.text;
+  if (!isLive() || !(waiting || reply?.streaming || reply?.audioPending)) return;
+  const heard = reply?.audioPending ? reply.text.slice(0,reply.heard) : reply?.text || "";
   cancelAudio();
   sendFrame({type:"interrupt",utteranceUntilInterrupt:heard});
-  reply.body.textContent = heard;
+  const body = reply?.body || addTurn("SiteBridge");
+  body.textContent = heard;
   const mark = document.createElement("span");
   mark.className = "cut-marker";
   mark.textContent = "┃ Interrupted here";
-  reply.body.append(mark);
+  body.append(mark);
   reply = null;
   waiting = false;
   ignoreTokens = true;
@@ -441,12 +456,8 @@ $("call").onclick = () => {
   else { disconnectMessage = "Field line closed."; stopMic(); cancelAudio(); socket.close(); controls(); }
 };
 $("interrupt").onclick = interrupt;
-$("presets").onclick = e => {
-  const btn = e.target.closest("[data-preset]");
-  if (btn) promptCall(presets[Number(btn.dataset.preset)][2]);
-};
 document.querySelectorAll("[data-digit]").forEach(b=>b.onclick = () =>
-  requestTurn({type:"dtmf",digit:b.dataset.digit},b.dataset.digit+" · "+(b.dataset.digit === "1" ? "Priority page" : "Status readout")));
+  requestTurn({type:"dtmf",digit:b.dataset.digit},b.textContent.trim()));
 $("utterance-form").onsubmit = e => {
   e.preventDefault();
   if (!isLive() || waiting || reply?.streaming) return;
@@ -491,10 +502,36 @@ async function loadXml() {
   $("xml").textContent = "Loading TwiML…";
   try {
     const response = await fetch("/twiml",{cache:"no-store"});
+    if (response.status === 403) { $("xml").textContent = "This webhook requires a signed Twilio request."; return; }
     if (!response.ok) throw new Error();
     $("xml").textContent = await response.text();
   } catch { $("xml").textContent = "TwiML is unavailable. Refresh to retry."; }
 }
+
+async function exportHandoff(copy) {
+  const note = $("export-note");
+  try {
+    const response = await fetch("/api/handoff", { cache: "no-store" });
+    if (!response.ok) throw new Error("Handoff unavailable. Please retry.");
+    const report = await response.json();
+    if (copy) {
+      await navigator.clipboard.writeText(report.markdown);
+      note.textContent = "Markdown copied.";
+    } else {
+      const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "sitebridge-handoff-" + report.generatedAt.replaceAll(":", "-") + ".json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      note.textContent = "JSON download started.";
+    }
+  } catch {
+    note.textContent = copy ? "Copy failed. Retry or download the JSON, which includes the Markdown." : "Download failed. Please retry.";
+  }
+}
+$("copy-handoff").onclick = () => exportHandoff(true);
+$("download-handoff").onclick = () => exportHandoff(false);
 function selectTrace(view) {
   traceView = view;
   const xml = view === "xml";

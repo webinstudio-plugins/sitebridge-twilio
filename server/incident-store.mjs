@@ -68,6 +68,10 @@ export const ON_CALL_ROSTER = [
   { id: "eng-ic", name: "Elena Rostova", role: "Principal Incident Commander", specialty: "software", status: "available" }
 ];
 
+function initialTelemetry() {
+  return { lastTtftMs: null, lastBargeInAbortMs: null, totalTurns: 0, bargeInCount: 0, toolCallCount: 0, turnState: "IDLE" };
+}
+
 export class IncidentStore {
   constructor() {
     this.listeners = new Set();
@@ -108,6 +112,8 @@ export class IncidentStore {
       }
     ];
     this.activeCalls = new Map();
+    this.completedCalls = [];
+    this.telemetry = initialTelemetry();
     this.eventLog = [];
   }
 
@@ -135,6 +141,7 @@ export class IncidentStore {
     return {
       incidents: this.incidents,
       activeCalls: [...this.activeCalls.values()],
+      telemetry: { ...this.telemetry },
       runbooks: RUNBOOKS.map(({ id, category, title, escalationContact }) => ({ id, category, title, escalationContact })),
       roster: ON_CALL_ROSTER,
       recentEvents: this.eventLog.slice(0, 40)
@@ -152,11 +159,29 @@ export class IncidentStore {
       turns: 0,
       bargeIns: 0,
       lastLatencyMs: null,
-      transcript: []
+      transcript: [],
+      runbooksReferenced: [],
+      telemetry: initialTelemetry()
     };
     this.activeCalls.set(callSid, call);
     this.emit("CALL_CONNECTED", call);
+    this.measure(callSid, "LISTENING");
     return call;
+  }
+
+  measure(callSid, turnState, { increment, ...timings } = {}) {
+    const call = this.activeCalls.get(callSid);
+    if (!call) return;
+    for (const metrics of [call.telemetry, this.telemetry]) {
+      if (increment) metrics[increment]++;
+      Object.assign(metrics, timings, { turnState });
+    }
+    // An idle line should never hide a different line's active turn.
+    if (["IDLE", "LISTENING"].includes(turnState)) {
+      const busy = [...this.activeCalls.values()].find(c => !["IDLE", "LISTENING"].includes(c.telemetry.turnState));
+      this.telemetry.turnState = busy?.telemetry.turnState || (this.activeCalls.size ? "LISTENING" : "IDLE");
+    }
+    this.emit("TELEMETRY", { callSid, ...call.telemetry });
   }
 
   appendTranscript(callSid, role, text, meta = {}) {
@@ -167,6 +192,7 @@ export class IncidentStore {
     if (role === "caller") call.turns += 1;
     if (meta.latencyMs != null) call.lastLatencyMs = meta.latencyMs;
     this.emit("TRANSCRIPT", { callSid, entry });
+    return entry;
   }
 
   recordBargeIn(callSid, utteranceUntilInterrupt) {
@@ -180,8 +206,14 @@ export class IncidentStore {
     if (!call) return;
     call.status = "ENDED";
     call.endedAt = new Date().toISOString();
-    this.emit("CALL_ENDED", { callSid, turns: call.turns, bargeIns: call.bargeIns });
+    this.completedCalls.push(call);
+    if (this.completedCalls.length > 100) this.completedCalls.shift();
     this.activeCalls.delete(callSid);
+    call.telemetry.turnState = "IDLE";
+    const live = [...this.activeCalls.values()];
+    this.telemetry.turnState = live.find(c => c.telemetry.turnState !== "LISTENING")?.telemetry.turnState ||
+      (live.length ? "LISTENING" : "IDLE");
+    this.emit("CALL_ENDED", { callSid, turns: call.turns, bargeIns: call.bargeIns });
   }
 
   logIncident({ title, site, severity = "SEV-2", summary, caller = "field-caller", callSid = "" }) {
@@ -229,7 +261,18 @@ export class IncidentStore {
     return { ok: true, incident: inc };
   }
 
-  lookupRunbook({ query }) {
+  verifySafetyHold(incident, callSid) {
+    if (!incident || ["RESOLVED", "MITIGATED"].includes(incident.status)) return { ok: false };
+    if (!incident.safetyHoldVerified) {
+      incident.safetyHoldVerified = true;
+      incident.updatedAt = new Date().toISOString();
+      incident.timeline.push({ at: incident.updatedAt, kind: "SAFETY_HOLD_VERIFIED", text: "Caller confirmed the safety hold via keypad 9." });
+      this.emit("SAFETY_HOLD_VERIFIED", { callSid, incidentId: incident.id });
+    }
+    return { ok: true, incidentId: incident.id };
+  }
+
+  lookupRunbook({ query }, callSid) {
     const q = String(query || "").toLowerCase();
     let best = null;
     let bestScore = 0;
@@ -246,7 +289,9 @@ export class IncidentStore {
       }
     }
     if (!best) return { ok: false, reason: "No matching field runbook found for that symptom.", availableCategories: RUNBOOKS.map(r => r.category) };
-    this.emit("RUNBOOK_LOOKUP", { query, runbookId: best.id, title: best.title });
+    const call = this.activeCalls.get(callSid);
+    if (call && !call.runbooksReferenced.includes(best.id)) call.runbooksReferenced.push(best.id);
+    this.emit("RUNBOOK_LOOKUP", { callSid, query, runbookId: best.id, title: best.title });
     return { ok: true, runbook: best };
   }
 
@@ -274,6 +319,7 @@ export class IncidentStore {
   }
 
   getActiveIncidents() {
-    return this.incidents.slice(0, 6).map(({ id, title, site, severity, status }) => ({ id, title, site, severity, status }));
+    return this.incidents.filter(i => !["MITIGATED", "RESOLVED"].includes(i.status))
+      .map(({ id, title, site, severity, status }) => ({ id, title, site, severity, status }));
   }
 }
