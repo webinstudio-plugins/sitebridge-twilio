@@ -44,6 +44,13 @@ export function createSiteBridgeServer({ env = process.env, port = Number(env.PO
   const opsClients = new Set();
   const provider = resolveProvider(env);
   const twilioConfigured = Boolean(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_PHONE_NUMBER);
+  const outboundIpHits = new Map();
+  let outboundDayHits = [];
+  const outboundMaxPerIpHour = Number(env.OUTBOUND_MAX_PER_IP_HOUR || 3);
+  const outboundMaxPerDay = Number(env.OUTBOUND_MAX_PER_DAY || 20);
+  const outboundAllowedPrefixes = String(env.OUTBOUND_ALLOWED_PREFIXES || "+1,+82")
+    .split(",").map((s) => s.trim()).filter(Boolean);
+  const outboundMaxDurationSec = Math.min(Math.max(Number(env.OUTBOUND_MAX_DURATION_SEC || 300), 30), 600);
   const loopback = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/?$/i;
   const defaultScheme = loopback.test(publicDomain) ? "http://" : "https://";
   const externalOrigin = publicDomain ? new URL(publicDomain.includes("://") ? publicDomain : defaultScheme + publicDomain) : null;
@@ -105,7 +112,7 @@ export function createSiteBridgeServer({ env = process.env, port = Number(env.PO
       return;
     }
 
-    // 3. Outbound Demo Call Trigger (for Twilio judges to receive a live call!)
+    // 3. Outbound Demo Call Trigger (for Twilio judges to receive a live call, with budget & abuse guards)
     if (url.pathname === "/api/call" && req.method === "POST") {
       try {
         const body = JSON.parse((await readBody(req)) || "{}");
@@ -113,6 +120,19 @@ export function createSiteBridgeServer({ env = process.env, port = Number(env.PO
         if (!/^\+[1-9]\d{6,14}$/.test(to)) {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: false, error: "Provide an E.164 phone number (e.g. +14155550199)." }));
+          return;
+        }
+        if (env.OUTBOUND_CALL_SECRET) {
+          const supplied = String(req.headers["x-sitebridge-secret"] || body.secret || "");
+          if (supplied !== env.OUTBOUND_CALL_SECRET) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Valid outbound call passcode required." }));
+            return;
+          }
+        }
+        if (outboundAllowedPrefixes.length && !outboundAllowedPrefixes.some((p) => to.startsWith(p))) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: `Outbound demo calls are limited to ${outboundAllowedPrefixes.join(", ")} numbers. Judges can also dial the inbound Twilio number directly.` }));
           return;
         }
         const sid = env.TWILIO_ACCOUNT_SID;
@@ -124,8 +144,20 @@ export function createSiteBridgeServer({ env = process.env, port = Number(env.PO
           res.end(JSON.stringify({ ok: false, error: "Twilio outbound credentials or PUBLIC_DOMAIN not configured on this instance. Use the live WebSocket Voice Simulator below." }));
           return;
         }
+        const now = Date.now();
+        const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
+        const ipRecent = (outboundIpHits.get(ip) || []).filter((ts) => now - ts < 3_600_000);
+        outboundDayHits = outboundDayHits.filter((ts) => now - ts < 86_400_000);
+        if (ipRecent.length >= outboundMaxPerIpHour || outboundDayHits.length >= outboundMaxPerDay) {
+          res.writeHead(429, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "Outbound demo rate limit reached. Dial the inbound SiteBridge number directly or retry later." }));
+          return;
+        }
+        ipRecent.push(now);
+        outboundIpHits.set(ip, ipRecent);
+        outboundDayHits.push(now);
         const twimlUrl = `https://${domain.replace(/^https?:\/\//, "")}/twiml`;
-        const params = new URLSearchParams({ To: to, From: from, Url: twimlUrl });
+        const params = new URLSearchParams({ To: to, From: from, Url: twimlUrl, TimeLimit: String(outboundMaxDurationSec) });
         const auth = Buffer.from(`${sid}:${token}`).toString("base64");
         const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Calls.json`, {
           method: "POST",

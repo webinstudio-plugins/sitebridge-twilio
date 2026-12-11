@@ -320,3 +320,25 @@ test("Compatible provider streams speech before completion and assembles fragmen
   assert.equal(store.telemetry.toolCallCount, 1);
   assert.equal((await (await fetch(base + "/api/health")).json()).llmProvider, "custom");
 });
+
+test("Outbound /api/call enforces prefix allowlist and optional passcode before dialing", async t => {
+  const { base } = await fixture(t, { env: {
+    OUTBOUND_CALL_SECRET: "judge-pass",
+    OUTBOUND_ALLOWED_PREFIXES: "+1,+82"
+  } });
+  const rNoSecret = await fetch(base + "/api/call", { method: "POST", body: JSON.stringify({ to: "+14155550199" }) });
+  assert.equal(rNoSecret.status, 403);
+  const rBadPrefix = await fetch(base + "/api/call", {
+    method: "POST",
+    headers: { "x-sitebridge-secret": "judge-pass" },
+    body: JSON.stringify({ to: "+442079460199" })
+  });
+  assert.equal(rBadPrefix.status, 403);
+  const rAllowed = await fetch(base + "/api/call", {
+    method: "POST",
+    headers: { "x-sitebridge-secret": "judge-pass" },
+    body: JSON.stringify({ to: "+821012345678" })
+  });
+  // Passes prefix + passcode guards, reaches Twilio credentials check cleanly
+  assert.equal(rAllowed.status, 503);
+});
