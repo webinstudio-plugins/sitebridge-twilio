@@ -10,7 +10,8 @@
     "test": "node --test --test-timeout=150000 tests/*.test.mjs",
     "test:browser": "node --test --test-timeout=150000 tests/browser.test.mjs",
     "screenshots": "node scripts/screenshots.mjs",
-    "verify:pages": "node scripts/verify-pages.mjs"
+    "verify:pages": "node scripts/verify-pages.mjs",
+    "measure:relay": "node scripts/measure-relay.mjs"
   },
   "dependencies": {
     "ws": "^8.23.1"

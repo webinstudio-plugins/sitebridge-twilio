@@ -95,11 +95,12 @@ npm run sync
 npm run check:mirror
 npm test
 npm run test:browser
+npm run measure:relay
 npm run screenshots
 npm audit
 ```
 
-After publishing, `npm run verify:pages` checks the public URL, compares every deployed file with `docs/` and exercises the browser workflow through export.
+Use `npm run measure:relay` for 100 signed loopback interruption trials on one call. It measures local cancellation and repair separately from delivery to the operator socket. After publishing, `npm run verify:pages` checks the public URL, compares every deployed file with `docs/` and exercises the browser workflow through export.
 
 Edit `public/` first. `npm run sync` copies the approved files and checks for unexpected mirror content. GitHub Pages publishes `main /docs`. A plain static server can serve the same directory at a project subpath.
 
