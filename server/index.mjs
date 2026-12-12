@@ -1,4 +1,3 @@
-// SiteBridge HTTP + Twilio Conversation Relay WebSocket Server
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,238 +5,230 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { IncidentStore } from "./incident-store.mjs";
 import { ConversationRelaySession, buildConversationRelayTwiml } from "./conversation-relay.mjs";
-import { resolveProvider } from "./llm.mjs";
-import { verifyTwilioSignature } from "./twilio-security.mjs";
+import { resolveProvider, readOnlyAssistant } from "./llm.mjs";
 import { buildHandoff } from "./handoff.mjs";
+import { RELAY_PATH, MAX_FRAME } from "../public/protocol.mjs";
+import { security, originFor } from "./access.mjs";
+import { outboundDialer, e164 } from "./outbound.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PUBLIC_DIR = path.join(__dirname, "..", "public");
+const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
 const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-
 const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".json": "application/json; charset=utf-8",
-  ".png": "image/png"
+  ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8"
 };
 
-function readBody(req) {
+function readBody(req, max = 64_000) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
-    req.on("data", (c) => {
+    req.on("data", c => {
       size += c.length;
-      if (size > 128_000) { req.destroy(); reject(new Error("Body too large")); return; }
-      chunks.push(c);
+      if (size <= max) chunks.push(c);
+      else reject(new RangeError("Body too large"));
     });
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     req.on("error", reject);
   });
 }
 
-export function createSiteBridgeServer({ env = process.env, port = Number(env.PORT || 8787),
-  publicDomain = env.PUBLIC_DOMAIN || env.RENDER_EXTERNAL_HOSTNAME || "", llmProvider } = {}) {
-  const store = new IncidentStore();
-  const opsClients = new Set();
-  const provider = resolveProvider(env);
-  const twilioConfigured = Boolean(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_PHONE_NUMBER);
-  const outboundIpHits = new Map();
-  let outboundDayHits = [];
-  const outboundMaxPerIpHour = Number(env.OUTBOUND_MAX_PER_IP_HOUR || 3);
-  const outboundMaxPerDay = Number(env.OUTBOUND_MAX_PER_DAY || 20);
-  const outboundAllowedPrefixes = String(env.OUTBOUND_ALLOWED_PREFIXES || "+1,+82")
-    .split(",").map((s) => s.trim()).filter(Boolean);
-  const outboundMaxDurationSec = Math.min(Math.max(Number(env.OUTBOUND_MAX_DURATION_SEC || 300), 30), 600);
-  const loopback = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/?$/i;
-  const defaultScheme = loopback.test(publicDomain) ? "http://" : "https://";
-  const externalOrigin = publicDomain ? new URL(publicDomain.includes("://") ? publicDomain : defaultScheme + publicDomain) : null;
+function serveStatic(req, res, url, target) {
+  const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+  if (!/^(?:fonts\/)?[a-z0-9][a-z0-9._-]*$/i.test(rel)) return false;
+  const file = path.join(PUBLIC_DIR, rel);
+  const mime = MIME[path.extname(file)];
+  if (!mime || !fs.existsSync(file) || !fs.lstatSync(file).isFile()) return false;
+  res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-cache" });
+  if (req.method === "HEAD") res.end();
+  else if (rel === "index.html") {
+    res.end(fs.readFileSync(file, "utf8").replace('data-target="browser"', `data-target="server" data-access="${target}"`));
+  } else fs.createReadStream(file).on("error", () => res.destroy()).pipe(res);
+  return true;
+}
 
-  store.subscribe((evt) => {
-    if (!opsClients.size) return;
-    const msg = JSON.stringify({ type: "EVENT", event: evt, snapshot: store.snapshot() });
-    for (const c of opsClients) {
-      if (c.readyState === 1) c.send(msg);
+function safeWire(record) {
+  if (record.frame.type !== "setup") return record;
+  const frame = { ...record.frame };
+  for (const field of ["accountSid", "customParameters", "callerName", "forwardedFrom", "from", "to"]) {
+    if (frame[field] != null) frame[field] = "[redacted]";
+  }
+  return { ...record, frame };
+}
+
+export function createSiteBridgeServer({ env = process.env,
+  publicDomain = env.PUBLIC_DOMAIN || env.RENDER_EXTERNAL_HOSTNAME || (env.FLY_APP_NAME ? env.FLY_APP_NAME + ".fly.dev" : ""), llmProvider, tokenDelay = 12, outboundRequest } = {}) {
+  const store = new IncidentStore();
+  const external = originFor(publicDomain);
+  const access = security(env, external);
+  const provider = resolveProvider(env);
+  const assistant = llmProvider || readOnlyAssistant(provider);
+  const dial = outboundDialer(env, external, outboundRequest);
+  const twilioConfigured = Boolean(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && e164(env.TWILIO_PHONE_NUMBER));
+  const transferEnabled = e164(env.TWILIO_SUPERVISOR_NUMBER);
+  const connections = { twilioConfigured, llmConfigured: !!provider.key, outboundConfigured: twilioConfigured && external?.protocol === "https:",
+    outboundPasscode: !!env.OUTBOUND_CALL_SECRET, transferEnabled };
+
+  async function webhook(req, res, url) {
+    if (!["POST","GET"].includes(req.method) || (url.pathname !== "/twiml" && req.method !== "POST")) {
+      return res.writeHead(405, { Allow: url.pathname === "/twiml" ? "GET, POST" : "POST" }).end();
     }
-  });
+    const body = req.method === "POST" ? await readBody(req) : "";
+    const params = new URLSearchParams(body);
+    if ((body && req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/x-www-form-urlencoded") ||
+        !access.signed(req, params)) return res.writeHead(403).end("Invalid Twilio signature.");
+    const origin = access.origin(req);
+    const domain = origin.host;
+    const wsUrl = (origin.protocol === "https:" ? "wss://" : "ws://") + domain + RELAY_PATH;
+    const xml = content => res.writeHead(200, { "Content-Type": "text/xml; charset=utf-8" }).end(content);
+    if (url.pathname === "/twiml") {
+      return xml(buildConversationRelayTwiml({ wsUrl, action: transferEnabled ? origin.origin + "/twiml/handoff" : undefined }));
+    }
+    const callSid = params.get("CallSid");
+    const call = store.activeCalls.get(callSid) || store.completedCalls.findLast(c => c.callSid === callSid);
+    let data;
+    try { data = JSON.parse(params.get("HandoffData")); } catch { /* Fail closed. */ }
+    if (transferEnabled && call?.supervisorRequested && data?.reason === "human-supervisor" && !call.transferAttempted) {
+      call.transferAttempted = true;
+      return xml(`<Response><Dial timeout="20" timeLimit="300"><Number>${env.TWILIO_SUPERVISOR_NUMBER}</Number></Dial></Response>`);
+    }
+    return xml("<Response><Hangup/></Response>");
+  }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", "http://localhost");
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-    if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
-
-    // 1. Twilio Voice Webhook -> Conversation Relay TwiML
-    if (url.pathname === "/twiml") {
-      if (!["GET", "POST"].includes(req.method)) { res.writeHead(405, { Allow: "GET, POST" }).end(); return; }
-      const domain = externalOrigin?.host || req.headers["x-forwarded-host"] || req.headers.host || `localhost:${port}`;
-      const local = loopback.test(domain);
-      const https = externalOrigin ? externalOrigin.protocol === "https:" :
-        (req.headers["x-forwarded-proto"] ? req.headers["x-forwarded-proto"] === "https" : !local);
-      if (env.TWILIO_AUTH_TOKEN && env.SKIP_TWILIO_SIGNATURE !== "true") {
-        let valid = false;
-        try {
-          const origin = externalOrigin || new URL((https ? "https://" : "http://") + domain);
-          // Twilio omits ports on HTTPS Voice callbacks. Keep the raw path/query encoding.
-          const signedUrl = origin.protocol + "//" + (https ? origin.hostname : origin.host) + req.url;
-          const body = req.method === "POST" ? await readBody(req) : "";
-          if (!body || req.headers["content-type"]?.split(";")[0].trim() === "application/x-www-form-urlencoded") {
-            valid = verifyTwilioSignature(env.TWILIO_AUTH_TOKEN, req.headers["x-twilio-signature"], signedUrl, new URLSearchParams(body));
-          }
-        } catch { /* Invalid public origin or unreadable request body. */ }
-        if (!valid) { res.writeHead(403, { "Content-Type": "text/plain" }).end("Invalid Twilio signature."); return; }
+    const json = (status, body) => res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify(body));
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Content-Security-Policy", "default-src 'self'; connect-src 'self' wss: ws:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    try {
+      if (!req.url?.startsWith("/") || req.url.startsWith("//") || req.url.includes("\\")) throw new Error("Bad request");
+      const url = new URL(req.url, "http://localhost");
+      const get = req.method === "GET";
+      if (["/twiml","/twiml/handoff"].includes(url.pathname)) return await webhook(req, res, url);
+      if (get && ["/health","/api/health"].includes(url.pathname)) {
+        return json(200, { ok: true, service: "sitebridge-twilio", version, uptimeSec: Math.floor(process.uptime()),
+          activeCalls: store.activeCalls.size, twilioConfigured, llmProvider: provider.name });
       }
-      const wsUrl = `${https ? "wss" : "ws"}://${domain}/ws`;
-      const xml = buildConversationRelayTwiml({
-        wsUrl,
-        welcomeGreeting: "SiteBridge incident command online. Tell me the site and what happened, or ask for a field runbook. You can interrupt me anytime."
-      });
-      res.writeHead(200, { "Content-Type": "text/xml; charset=utf-8" });
-      res.end(xml);
-      return;
-    }
-
-    // 2. Live Operations Board Snapshot
-    if (url.pathname === "/api/state" && req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({
-        ok: true,
-        twilioConfigured,
-        llmConfigured: Boolean(provider.key),
-        phoneNumber: env.TWILIO_PHONE_NUMBER || null,
-        ...store.snapshot()
-      }));
-      return;
-    }
-
-    // 3. Outbound Demo Call Trigger (for Twilio judges to receive a live call, with budget & abuse guards)
-    if (url.pathname === "/api/call" && req.method === "POST") {
-      try {
-        const body = JSON.parse((await readBody(req)) || "{}");
-        const to = String(body.to || "").trim();
-        if (!/^\+[1-9]\d{6,14}$/.test(to)) {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: "Provide an E.164 phone number (e.g. +14155550199)." }));
-          return;
-        }
-        if (env.OUTBOUND_CALL_SECRET) {
-          const supplied = String(req.headers["x-sitebridge-secret"] || body.secret || "");
-          if (supplied !== env.OUTBOUND_CALL_SECRET) {
-            res.writeHead(403, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "Valid outbound call passcode required." }));
-            return;
-          }
-        }
-        if (outboundAllowedPrefixes.length && !outboundAllowedPrefixes.some((p) => to.startsWith(p))) {
-          res.writeHead(403, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: `Outbound demo calls are limited to ${outboundAllowedPrefixes.join(", ")} numbers. Judges can also dial the inbound Twilio number directly.` }));
-          return;
-        }
-        const sid = env.TWILIO_ACCOUNT_SID;
-        const token = env.TWILIO_AUTH_TOKEN;
-        const from = env.TWILIO_PHONE_NUMBER;
-        const domain = externalOrigin?.host || req.headers["x-forwarded-host"] || req.headers.host;
-        if (!sid || !token || !from || !domain) {
-          res.writeHead(503, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: "Twilio outbound credentials or PUBLIC_DOMAIN not configured on this instance. Use the live WebSocket Voice Simulator below." }));
-          return;
-        }
-        const now = Date.now();
-        const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
-        const ipRecent = (outboundIpHits.get(ip) || []).filter((ts) => now - ts < 3_600_000);
-        outboundDayHits = outboundDayHits.filter((ts) => now - ts < 86_400_000);
-        if (ipRecent.length >= outboundMaxPerIpHour || outboundDayHits.length >= outboundMaxPerDay) {
-          res.writeHead(429, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: "Outbound demo rate limit reached. Dial the inbound SiteBridge number directly or retry later." }));
-          return;
-        }
-        ipRecent.push(now);
-        outboundIpHits.set(ip, ipRecent);
-        outboundDayHits.push(now);
-        const twimlUrl = `https://${domain.replace(/^https?:\/\//, "")}/twiml`;
-        const params = new URLSearchParams({ To: to, From: from, Url: twimlUrl, TimeLimit: String(outboundMaxDurationSec) });
-        const auth = Buffer.from(`${sid}:${token}`).toString("base64");
-        const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Calls.json`, {
-          method: "POST",
-          headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
-          body: params.toString()
-        });
-        const data = await r.json();
-        res.writeHead(r.ok ? 200 : r.status, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: r.ok, callSid: data.sid, status: data.status, error: data.message }));
-      } catch (err) {
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+      if (req.method === "POST" && url.pathname === "/api/ops/login") {
+        const data = JSON.parse(await readBody(req, 2048));
+        const cookie = access.login(req, data?.passcode);
+        if (!cookie) return json(403, { ok: false, error: "Operator access denied." });
+        res.setHeader("Set-Cookie", cookie);
+        return json(200, { ok: true });
       }
-      return;
+      if (url.pathname.startsWith("/api/") && !access.operator(req)) {
+        return json(403, { ok: false, error: "Operator access required." });
+      }
+      if (get && url.pathname === "/api/state") return json(200, { ok: true, ...connections, ...store.snapshot() });
+      if (get && url.pathname === "/api/handoff") {
+        const incidentId = url.searchParams.get("incidentId");
+        if (incidentId && !store.incidents.some(i => i.id === incidentId)) return json(404, { error: "Unknown incident" });
+        if (url.searchParams.get("sealed") === "1") {
+          const packet = store.seals.get(incidentId);
+          return packet ? json(200, packet) : json(404, { error: "No sealed handoff" });
+        }
+        return json(200, await buildHandoff(store, { incidentId }));
+      }
+      const closeId = url.pathname.match(/^\/api\/incidents\/(INC-\d+)\/resolve$/)?.[1];
+      if (req.method === "POST" && closeId) {
+        if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+          return json(415, { error: "JSON required." });
+        }
+        const body = JSON.parse(await readBody(req, 2048));
+        const incident = store.incidents.find(i => i.id === closeId);
+        if (!incident) return json(404, { error: "Unknown incident." });
+        if (store.activeCalls.has(incident.callSid) || incident.status === "RESOLVED" ||
+            body?.callSid !== incident.callSid || body.updatedAt !== incident.updatedAt) {
+          return json(409, { error: "Incident changed or call active. Review the board." });
+        }
+        store.resolve(incident, "operator");
+        return json(200, { ok: true, incidentId: incident.id, status: incident.status });
+      }
+      if (req.method === "POST" && url.pathname === "/api/call") {
+        return await dial(req, JSON.parse(await readBody(req, 2048)), json);
+      }
+      if ((get || req.method === "HEAD") && serveStatic(req, res, url,
+        access.operator(req) ? "open" : env.OPS_ACCESS_TOKEN ? "locked" : "disabled")) return;
+      json(404, { ok: false, error: "Not found" });
+    } catch (error) {
+      if (!res.headersSent) json(error instanceof RangeError ? 413 : 400, { ok: false, error: "Invalid request." });
     }
-
-    // 4. Health check
-    if (url.pathname === "/health" || (url.pathname === "/api/health" && req.method === "GET")) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "sitebridge-twilio", version, uptimeSec: Math.floor(process.uptime()),
-        activeCalls: store.activeCalls.size, twilioConfigured, llmProvider: provider.name }));
-      return;
-    }
-
-    if (url.pathname === "/api/handoff" && req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(buildHandoff(store)));
-      return;
-    }
-
-    // 5. Static frontend files
-    const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
-    const safePath = path.resolve(PUBLIC_DIR, rel);
-    if (safePath.startsWith(PUBLIC_DIR) && fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
-      const ext = path.extname(safePath);
-      res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
-      fs.createReadStream(safePath).pipe(res);
-      return;
-    }
-
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: false, error: "Not found" }));
   });
 
-  const wssRelay = new WebSocketServer({ noServer: true, maxPayload: 128_000 });
-  const wssOps = new WebSocketServer({ noServer: true });
+  const wssRelay = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME });
+  const wssOps = new WebSocketServer({ noServer: true, maxPayload: 512 });
 
   server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    if (url.pathname === "/ws") {
-      wssRelay.handleUpgrade(req, socket, head, (ws) => wssRelay.emit("connection", ws, req));
-    } else if (url.pathname === "/ws/ops") {
-      wssOps.handleUpgrade(req, socket, head, (ws) => wssOps.emit("connection", ws, req));
-    } else {
-      socket.destroy();
+    socket.on("error", () => socket.destroy());
+    const deny = status => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    const route = req.url.split("?")[0];
+    let wss;
+    if (route === RELAY_PATH || route === "/ws") {
+      if (!access.signed(req, new URLSearchParams(), true)) return deny("403 Forbidden");
+      wss = wssRelay;
+    } else if (route === "/ws/ops") {
+      if (!access.operator(req)) return deny("403 Forbidden");
+      wss = wssOps;
+    } else return deny("404 Not Found");
+    wss.handleUpgrade(req, socket, head, ws => wss.emit("connection", ws, req));
+  });
+
+  wssRelay.on("connection", (ws, req) => {
+    const session = new ConversationRelaySession({ ws, store, llmProvider: assistant, tokenDelay,
+      accountSid: env.TWILIO_ACCOUNT_SID, legacy: req.url.split("?")[0] === "/ws" });
+    const deadline = setTimeout(() => { if (!session.callSid) ws.close(1008, "Setup timeout"); }, 10_000);
+    deadline.unref();
+    ws.on("message", (data, binary) => {
+      if (binary) return ws.close(1003, "Text frames required");
+      session.handleMessage(data).catch(() => ws.close(1011, "Relay error"));
+    });
+    ws.on("error", () => ws.terminate());
+    ws.on("close", () => { clearTimeout(deadline); session.close(); });
+  });
+
+  const broadcast = message => {
+    const raw = JSON.stringify(message);
+    for (const ws of wssOps.clients) {
+      if (ws.bufferedAmount > 2_000_000) ws.close(1013, "Slow operator connection");
+      else if (ws.readyState === 1) ws.send(raw);
     }
+  };
+  store.onWire(record => {
+    if (wssOps.clients.size) broadcast({ type: "WIRE", record: safeWire(record) });
   });
-
-  wssRelay.on("connection", (ws) => {
-    const session = new ConversationRelaySession({ ws, store, provider, llmProvider });
-    ws.on("message", (data) => { session.handleMessage(data).catch(() => ws.close(1011, "Relay error")); });
+  store.subscribe(event => {
+    if (wssOps.clients.size) broadcast({ type: "EVENT", event, snapshot: store.snapshot() });
+  });
+  wssOps.on("connection", ws => {
     ws.on("error", () => ws.terminate());
-    ws.on("close", () => session.close());
+    ws.on("message", () => ws.close(1008, "Read-only feed"));
+    ws.send(JSON.stringify({ type: "SNAPSHOT", ...connections, snapshot: store.snapshot(), frames: store.frames.map(safeWire) }));
   });
 
-  wssOps.on("connection", (ws) => {
-    opsClients.add(ws);
-    ws.on("error", () => ws.terminate());
-    ws.send(JSON.stringify({ type: "SNAPSHOT", snapshot: store.snapshot() }));
-    ws.on("close", () => opsClients.delete(ws));
-  });
-
+  // Detect dead links, including disconnected Twilio peers behind a proxy.
+  const heartbeat = setInterval(() => {
+    for (const wss of [wssOps, wssRelay]) for (const ws of wss.clients) {
+      if (ws.waitingForPong) ws.terminate();
+      else if (ws.readyState === 1) {
+        ws.waitingForPong = true;
+        ws.once("pong", () => { ws.waitingForPong = false; });
+        ws.ping();
+      }
+    }
+  }, 30_000);
+  heartbeat.unref();
+  const expiry = setInterval(() => store.expirePending(), 1000);
+  expiry.unref();
+  server.on("close", () => { clearInterval(heartbeat); clearInterval(expiry); });
   return { server, store, wssRelay, wssOps };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (fs.existsSync(".env")) process.loadEnvFile(".env");
   const port = Number(process.env.PORT || 8787);
-  const { server } = createSiteBridgeServer({ port });
+  const { server } = createSiteBridgeServer();
   server.listen(port, "0.0.0.0", () => {
-    console.log(`SiteBridge Conversation Relay server listening on http://127.0.0.1:${port}`);
+    console.log(`SiteBridge v${version} listening on http://127.0.0.1:${port}`);
   });
 }

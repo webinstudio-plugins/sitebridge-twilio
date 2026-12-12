@@ -9,3 +9,5 @@ services:
     envVars:
       - key: PORT
         value: "8787"
+      - key: OPS_ACCESS_TOKEN
+        generateValue: true

@@ -1,0 +1,290 @@
+/* Keep the caller's new turn in view when the cut summary appears. */
+.has-repair .signal { padding-block:9px; display:grid; grid-template-columns:1fr; grid-template-rows:30px; align-items:center }
+.has-repair .signal-info,.has-repair #waveform { grid-area:1 / 1 }
+.has-repair #waveform { width:calc(100% - 195px); margin:0 0 0 138px; height:30px }
+.has-repair #transcript { padding-block:12px }
+.has-repair .turn+.turn { margin-top:11px }
+.has-repair .turn p { font-size:13px; line-height:1.48 }
+@media(min-width:1550px) {
+  :root { --pad:24px; --crew:272px }
+  .turn p { font-size:15px }
+  .has-repair .turn p { font-size:14px }
+  td,td button { font-size:14px }
+}
+@media(max-height:860px) and (min-width:1001px) {
+  :root { --header:58px; --overview:94px; --footer:42px; --pad:17px; --panel-head:49px; --gap:14px; --crew:225px;
+    --view:max(590px,calc(100dvh - var(--header) - var(--overview) - var(--footer))) }
+  .controls { padding-block:11px 13px }
+  .keys button { min-height:51px; padding-block:5px }
+  .key-label { margin:11px 0 7px }
+  #scenarios,#live-controls { padding-top:12px }
+  #scenarios button { min-height:34px }
+  #interrupt { min-height:41px }
+  #utterance-form { min-height:42px; margin-top:9px; padding:4px }
+  .signal { padding-block:11px 9px }
+  #waveform { margin-top:2px; height:40px }
+  .has-repair .signal { padding-block:6px }
+  .turn+.turn { margin-top:12px }
+  .turn p { line-height:1.45; font-size:13px }
+  #transcript { padding-block:13px }
+  h1 { font-size:27px }
+  .meta { margin-bottom:6px }
+  dd { font-size:23px }
+  .report-head { padding-block:12px }
+  .timeline li>div { padding-bottom:14px }
+  .digest { padding-block:12px }
+}
+@media(max-width:1260px) {
+  :root { --gap:14px; --pad:16px }
+  .wrap { width:calc(100% - 44px) }
+  .topbar { gap:30px }
+  .brand { font-size:21px }
+  nav { gap:18px }
+  nav a { font-size:13px; gap:7px }
+  .utilities { gap:13px }
+  .badge { font-size:11.5px }
+  #board { grid-template-columns:minmax(0,1.26fr) minmax(0,1fr) }
+  .panel-head { gap:11px }
+  .voice .right { gap:6px }
+  .voice .subtle,.voice .danger { font-size:12px }
+  .metrics>div { padding-inline:19px }
+  .metrics>div:last-child { padding-right:0 }
+  .actions { gap:6px }
+  .actions .button,.actions .primary { font-size:12px; padding-inline:9px }
+  .filters .tabs { gap:15px }
+  .filters .search { max-width:150px }
+  .wire-cols { grid-template-columns:110px 62px 92px minmax(0,1fr) }
+}
+@media(max-width:1130px) {
+  .utilities #clock { display:none }
+  .metrics>div { padding-inline:15px }
+  .voice #connection { font-size:0; gap:0 }
+  #available { font-size:10px }
+  .tabs { gap:16px }
+  .keys { gap:5px }
+  .keys button { font-size:11px }
+  .filters .tabs { gap:12px }
+  .filters .tabs button { font-size:12px }
+  .filters .search { max-width:130px }
+  .wire-body { grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) }
+  .report-head .actions { justify-content:flex-end; max-width:450px }
+  .report-head .actions button { min-height:30px }
+  .breakdown { font-size:11px; gap:6px }
+}
+@media(max-width:1000px) {
+  :root { --overview:auto; --header:auto; --footer:auto; --pad:18px; --crew:248px; --panel-head:53px; --gap:16px }
+  .topbar { flex-wrap:wrap; height:auto; padding-top:15px; gap:6px 10px }
+  nav { height:50px; order:3; flex-basis:100%; gap:30px }
+  .utilities #clock { display:block }
+  .overview { padding-block:22px; gap:20px; flex-wrap:wrap }
+  .metrics { width:100%; justify-content:space-between }
+  .metrics>div { padding-inline:4vw }
+  .metrics>div:last-child { padding-right:2vw }
+  dd { font-size:22px }
+  .view { height:auto }
+  #board { display:flex; flex-direction:column-reverse }
+  .map-column { grid-template-rows: min(52vw,530px) var(--crew) }
+  .voice { height:660px }
+  .voice #connection { font-size:12px; gap:6px }
+  .has-repair .turn p { font-size:14px }
+  .keys button { font-size:12px }
+  footer { min-height:52px; font-size:11px }
+  .wire-body,#report-body { grid-template-columns:100%; min-height:auto }
+  #protocol .panel-head { padding-block:10px }
+  .panel-head h2 { font-size:15px }
+  .wire-list { border:none; border-bottom:1px solid var(--line) }
+  .wire-detail { max-height:none }
+  #frames { flex:none; height:36dvh; min-height:180px }
+  .filters .tabs button { font-size:13px }
+  .filters .tabs { gap:18px }
+  .filters .search { max-width:200px }
+  #json { min-height:0 }
+  .report-head { flex-wrap:wrap }
+  .report-head .actions { justify-content:flex-start; max-width:none }
+  .report-head .actions button { min-height:37px }
+  #report-body { display:flex; flex-direction:column-reverse }
+  .report-right { display:contents }
+  .checksum { order:3 }
+  .timeline { order:2 }
+  .report-call { flex:none }
+}
+@media(max-width:700px) {
+  .utilities #clock { display:none }
+  .wrap { width:calc(100% - 32px) }
+  .metrics>div { padding-inline:3vw }
+  .metrics>div:last-child { padding-right:1vw }
+  .meta { font-size:12px }
+  #wire-link { display:none }
+  footer { flex-wrap:wrap; justify-content:center; gap:5px; padding:14px 0; font-size:11px }
+  #disclaimer { border:0; padding:0 }
+  .topbar { padding-top:12px }
+  .brand { gap:8px; font-size:20px }
+  .brand img { width:28px; height:28px }
+  #help { margin:0; width:24px }
+  .utilities { gap:9px }
+  .utilities .badge { padding:6px 8px; font-size:10.5px; gap:5px }
+  .filters { flex-wrap:wrap; padding-block:0 10px; gap:8px }
+  .filters .tabs { height:42px }
+  .filters .search { max-width:none; width:100%; min-height:39px }
+  .search input,#utterance,.directory input { font-size:16px }
+  #protocol .panel-head { align-items:flex-start; flex-direction:column; padding-block:15px; gap:12px }
+  #protocol .right { margin:0 }
+  .map-column { grid-template-rows:min(65vw,350px) var(--crew) }
+  .wire-cols { grid-template-columns:95px 55px 85px minmax(0,1fr) }
+  #map-modal { height:min(72dvh,90vw) }
+}
+@media(max-width:540px) {
+  :root { --pad:13px; --gap:13px; --crew:244px; --panel-head:49px; --corner:8px }
+  .wrap { width:calc(100% - 24px) }
+  .topbar { gap:6px }
+  .brand { font-size:18px }
+  .brand img { width:26px; height:26px }
+  nav { justify-content:space-between; gap:4px; height:45px }
+  nav a { font-size:12px; gap:5px }
+  nav .icon { height:15px; width:15px }
+  .utilities { gap:6px; max-width:58% }
+  .utilities .badge { font-size:10px; line-height:1.15; padding:6px; letter-spacing:-.01em }
+  .utilities .badge .icon { width:13px; height:13px }
+  .overview { gap:17px; padding-block:16px }
+  .meta { gap:9px; font-size:11px }
+  .priority { font-size:10px; white-space:nowrap; letter-spacing:.03em; padding:3px 6px }
+  #incident-id { font-size:10px; white-space:nowrap }
+  #location { padding-left:7px; line-height:1.3; gap:4px }
+  h1 { font-size:23px; letter-spacing:-.037em }
+  .metrics>div { padding-inline:2.8vw }
+  .metrics>div:last-child { padding-right:0 }
+  dt { font-size:9px; letter-spacing:.02em }
+  dt .icon { display:none }
+  dd { font-size:19px; margin-top:4px }
+  dd small { font-size:10px; margin-left:3px }
+  h2,.panel-head h2 { font-size:14px; gap:7px }
+  h2 .icon,.tabs .icon { width:17px; height:17px }
+  .panel-head { gap:8px }
+  .panel-head .right { gap:5px }
+  .voice { height:614px }
+  .voice.has-repair { height:689px }
+  .voice #connection { font-size:0; gap:0 }
+  .voice .danger,.voice .button { padding-inline:9px; font-size:11px; min-height:32px }
+  #readout { padding:0 6px; font-size:0; gap:0 }
+  #readout .icon { width:18px; height:18px }
+  #scenarios { gap:6px; padding-top:12px }
+  #scenarios button { font-size:11.5px; gap:4px; letter-spacing:-.02em; padding:0 4px; min-height:39px }
+  #scenarios .icon { width:14px; height:14px }
+  .signal { padding-block:11px 8px }
+  #waveform { height:36px }
+  #transcript { padding-block:12px }
+  .turn { gap:8px }
+  .turn+.turn { margin-top:12px }
+  .turn p,.has-repair .turn p { font-size:13px; line-height:1.5 }
+  .turn h3 { font-size:12px }
+  .avatar { width:25px; height:25px }
+  .avatar .icon { width:15px; height:15px }
+  .controls { padding-block:12px }
+  #interrupt { font-size:13px }
+  #interrupt kbd { display:none }
+  #utterance::placeholder { font-size:12px }
+  #utterance-form { gap:5px; margin-top:9px }
+  .key-label { margin:12px 0 8px }
+  .keys { gap:5px }
+  .keys button { font-size:10px; letter-spacing:-.02em; min-height:55px }
+  .tabs button { font-size:13px; gap:6px }
+  .tabs { gap:14px }
+  .tabs .icon { display:none }
+  #available { font-size:9px }
+  .section-code { font-size:10px; padding-left:9px }
+  .map-column { grid-template-rows:min(77vw,368px) var(--crew) }
+  .map-panel .subtle { font-size:11px }
+  .map-tools { bottom:8px; right:7px }
+  .map-tools button { width:29px; height:29px }
+  .map-key { padding:6px 8px; bottom:8px; left:8px; font-size:9px; gap:9px }
+  .north { top:7px; right:12px; font-size:10px }
+  .north svg { width:14px; height:15px }
+  td,td button,.status { font-size:11px; white-space:nowrap }
+  td button { gap:5px }
+  th { font-size:9.5px }
+  td,th { padding:0 2px }
+  td:first-child,th:first-child { width:23% }
+  td:last-child,th:last-child { width:17% }
+  td .icon { width:14px; height:14px }
+  #event-log p { gap:10px; font-size:12px }
+  #event-log time { font-size:10px }
+  #event-log code { font-size:11px }
+  .actions { gap:7px }
+  .actions .primary,.actions .button { font-size:11px; gap:4px; padding:0 7px }
+  .actions .square { display:none }
+  .filters .tabs { width:100%; justify-content:space-between; gap:5px }
+  .filters .tabs button { font-size:11.5px }
+  .wire-cols { grid-template-columns:79px 46px 72px minmax(0,1fr); padding:0 9px }
+  button.wire-cols,.wire-cols time,.type,.flow { font-size:10px }
+  .type { padding:3px 5px }
+  #wire-count { gap:10px; font-size:9px }
+  #wire-count .dot { width:5px; height:5px }
+  .timeline li { font-size:13px; gap:14px }
+  .timeline li>div { padding-left:14px }
+  .line time,.timeline time { font-size:10px }
+  .call-facts { gap:6px 10px; font-size:11px }
+  .checksum .online { font-size:11px }
+  .digest code { font-size:12px }
+}
+@media(max-width:380px) {
+  :root { --pad:10px }
+  nav .icon,#scenarios .icon,.badge .icon,#available,.actions button .icon,.voice #connection { display:none }
+  .tabs button { font-size:12px }
+  dt { font-size:8px }
+  dd { font-size:16px }
+  .keys { gap:3px }
+  .keys button { font-size:9px }
+  .brand { gap:5px; font-size:16px }
+  .brand img { width:22px; height:22px }
+  nav a { font-size:11px }
+  .map-panel .subtle { font-size:0; gap:0 }
+  td:last-child .icon { display:none }
+  .status,td,td button { font-size:10px; gap:4px }
+  #wire-count { flex-wrap:wrap }
+}
+@media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important } }
+
+@media print {
+  @page { margin:14mm; size:A4 }
+  :root { color-scheme:light; --panel:white; --base:white; --ink:#121d24; --line:#b4c2cd; --muted:#344354; --quiet:#334155; --pad:0; --gap:12px; --panel-head:34px; font-size:11pt; color:#151f2b; background:white }
+  .wrap { width:100%; max-width:none }
+  .top,footer,button,nav,.actions,.skip,dialog,#toast,#choose,.signal,.controls,.map-tools,#board,#protocol { display:none!important }
+  .print-only { display:block!important; font-size:9pt; color:#344354; margin-top:14px }
+  .overview,#report,#report-body,.report-right,.timeline,.report-call,.scroll,.panel { display:block; height:auto; min-height:0; max-height:none; overflow:visible; border:0; background:none }
+  .overview { padding:0 0 10px; border-bottom:2px solid #152435 }
+  .metrics { margin-top:12px; width:100%; justify-content:space-between }
+  .metrics>div { padding:0 12px }
+  dt,dd small { font-size:8pt }
+  dd { font-size:14pt }
+  .priority,#incident-id,#location,dd,dd.P0,dd.P1,#ttft,.line,.line time,.digest code,.checksum .online,.cut-tag,.good,.timeline time,.meta,.section-code { color:#192c3d!important; background:none!important; padding:0; border:none }
+  .report-head,.panel-head,.timeline li,.line,.checksum { break-inside:avoid }
+  .panel-head { break-after:avoid; margin-bottom:8px }
+  .timeline li { gap:14px; font-size:10pt }
+  .timeline li>div { padding-bottom:8px; border:0 }
+  .timeline li>div:before { display:none }
+  .digest { padding:0 0 10px }
+  .digest code { font-size:9pt }
+  .line { padding:6px 0; font-size:10pt }
+  .line b { display:inline; margin-right:6px }
+  .report-head { padding:12px 0; border:0 }
+  h1 { font-size:20pt }
+}
+
+@media screen and (max-width:540px) {
+  .analysis-top>div { padding-inline:6px }
+  .analysis-top .small,.analysis-top strong small { font-size:9px }
+  .analysis-top strong { font-size:17px }
+  .measure-key,.measure-key b { font-size:10px }
+  .measure-key .dot { width:6px; height:6px; margin-right:3px }
+  .cut-text { padding:11px }
+  .analysis-footer,.analysis-footer .button { font-size:11px; gap:4px }
+  .analysis-footer .button { padding:5px 7px }
+  .analysis-footer>span { gap:4px }
+  .result-tags span { font-size:11px }
+  .actions .square { display:flex; margin-right:0 }
+  .actions { display:grid; width:100%; grid-template-columns:34px 1fr 1fr }
+  .actions #toggle-seal { grid-column:2 / -1; grid-row:1 }
+  .actions #export { grid-column:1 / -1 }
+  .actions:has(#toggle-seal:not([hidden])) #copy-md { grid-column:1 / 3 }
+  .actions #refresh { grid-column:1; grid-row:1 }
+}

@@ -6,6 +6,7 @@ primary_region = "iad"
 
 [env]
   PORT = "8787"
+  CUDA_VISIBLE_DEVICES = ""
 
 [http_service]
   internal_port = 8787

@@ -5,3 +5,11 @@
 !public/**
 !server/
 !server/**
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*secret*
+**/*.mp3
+**/*.mp4
+**/.qa/

@@ -10,15 +10,17 @@ import { createSiteBridgeServer } from "../server/index.mjs";
 import { buildConversationRelayTwiml, sanitizeForVoice } from "../server/conversation-relay.mjs";
 
 test("TwiML endpoint returns valid ConversationRelay XML with interruptible=true and dtmfDetection=true", async () => {
-  const { server } = createSiteBridgeServer({ env: {}, port: 0, publicDomain: "sitebridge.example.com" });
+  const { server } = createSiteBridgeServer({ env: { TWILIO_AUTH_TOKEN: "fixture" }, port: 0, publicDomain: "sitebridge.example.com" });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address();
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/twiml`, { method: "POST" });
+    const res = await fetch(`http://127.0.0.1:${port}/twiml`, { method: "POST", headers: {
+      "X-Twilio-Signature": createHmac("sha1", "fixture").update("https://sitebridge.example.com/twiml").digest("base64")
+    } });
     assert.equal(res.status, 200);
     const xml = await res.text();
     assert.match(xml, /<ConversationRelay /);
-    assert.match(xml, /url="wss:\/\/sitebridge\.example\.com\/ws"/);
+    assert.match(xml, /url="wss:\/\/sitebridge\.example\.com\/ws\/conversation-relay"/);
     assert.match(xml, /interruptible="true"/);
     assert.match(xml, /dtmfDetection="true"/);
   } finally {
@@ -33,7 +35,7 @@ test("Voice sanitizer strips markdown and expands severity codes for natural spe
 });
 
 test("Full Twilio Conversation Relay WebSocket lifecycle: setup, incident log, runbook lookup, barge-in interrupt, DTMF escalation, and live Ops sync", async () => {
-  const { server, store } = createSiteBridgeServer({ env: {}, port: 0 });
+  const { server, store } = createSiteBridgeServer({ env: { SKIP_TWILIO_SIGNATURE: "true" }, port: 0 });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address();
 
@@ -70,15 +72,15 @@ test("Full Twilio Conversation Relay WebSocket lifecycle: setup, incident log, r
     const turn1 = collectTurn();
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Critical breaker outage at Harbor Substation 7, generator frequency dropping" }));
     const reply1 = await turn1;
-    assert.match(reply1, /severity one/i);
+    assert.match(reply1, /priority zero/i);
     assert.match(reply1, /INC-104/);
     assert.equal(store.incidents[0].id, "INC-104");
-    assert.equal(store.incidents[0].severity, "SEV-1");
+    assert.equal(store.incidents[0].severity, "P0");
 
     // 3. Caller asks for runbook and then interrupts mid-speech (barge-in!)
     ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Read me the substation transfer switch runbook steps" }));
     await new Promise((r) => setTimeout(r, 45));
-    ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "Runbook Substation Transfer Switch Failover." }));
+    ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "Runbook" }));
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(store.activeCalls.get("CA_TEST_9001").bargeIns, 1);
 
@@ -86,7 +88,7 @@ test("Full Twilio Conversation Relay WebSocket lifecycle: setup, incident log, r
     const turnDtmf = collectTurn();
     ws.send(JSON.stringify({ type: "dtmf", digit: "1" }));
     const replyDtmf = await turnDtmf;
-    assert.match(replyDtmf, /paged/i);
+    assert.match(replyDtmf, /handoff recorded/i);
     assert.equal(store.incidents[0].escalations.length, 1);
 
     // 5. Verify live Ops Board received real-time events
@@ -104,7 +106,7 @@ test("Full Twilio Conversation Relay WebSocket lifecycle: setup, incident log, r
 });
 
 async function fixture(t, options = {}) {
-  const { server, store, wssRelay, wssOps } = createSiteBridgeServer({ port: 0, env: {}, ...options });
+  const { server, store, wssRelay, wssOps } = createSiteBridgeServer({ port: 0, ...options, env: { SKIP_TWILIO_SIGNATURE: "true", ...options.env } });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
     for (const wss of [wssRelay, wssOps]) for (const ws of wss.clients) ws.terminate();
@@ -213,7 +215,7 @@ test("Interrupt aborts the active signal and repairs history at the spoken bound
   assert.equal(interrupted.bargeInCount, 1);
   for (const value of [interrupted.lastTtftMs, interrupted.lastBargeInAbortMs]) assert.ok(Number.isFinite(value) && value >= 0);
   assert.equal(await requestTurn(ws, { type: "prompt", voicePrompt: "continue" }), "Acknowledged.");
-  assert.deepEqual(contexts[1].history.map(m => m.content), ["start", "Copy. [interrupted by caller]", "continue"]);
+  assert.deepEqual(contexts[1].history.map(m => m.content), ["start", "Copy.", "continue"]);
   assert.equal(store.telemetry.totalTurns, 2);
   const states = store.eventLog.filter(e => e.type === "TELEMETRY").map(e => e.payload.turnState);
   for (const state of ["SPEAKING", "THINKING", "LISTENING", "BARGE_IN_ABORTED"]) assert.ok(states.includes(state));
@@ -225,14 +227,14 @@ test("DTMF 1, 0 and 9 act on the correct incident while another call is active",
   await requestTurn(first, { type: "prompt", voicePrompt: "SEV-2 chiller failure at East Data Center." });
   await requestTurn(other, { type: "prompt", voicePrompt: "SEV-1 fiber vault cut at North Tower." });
   for (const digit of ["9", "9"]) assert.match(await requestTurn(first, { type: "dtmf", digit }), /safety hold verified.*INC-104/i);
-  assert.match(await requestTurn(first, { type: "dtmf", digit: "1" }), /paged.*INC-104/i);
-  assert.match(await requestTurn(first, { type: "dtmf", digit: "0" }), /4 active incidents/i);
+  assert.match(await requestTurn(first, { type: "dtmf", digit: "1" }), /INC-104.*handoff/i);
+  assert.match(await requestTurn(first, { type: "dtmf", digit: "0" }), /supervisor requested/i);
   const [fiber, chiller] = store.incidents;
   assert.equal(chiller.safetyHoldVerified, true);
   assert.equal(chiller.timeline.filter(e => e.kind === "SAFETY_HOLD_VERIFIED").length, 1);
   assert.ok(!fiber.safetyHoldVerified);
-  assert.equal(chiller.escalations.length, 1);
-  assert.equal(store.telemetry.toolCallCount, 8);
+  assert.equal(chiller.escalations.length, 2);
+  assert.equal(store.telemetry.toolCallCount, 4);
   assert.ok(store.eventLog.some(e => e.type === "TELEMETRY" && e.payload.turnState === "TOOL_RUNNING"));
 });
 
@@ -257,7 +259,7 @@ test("Post-call handoff retains sanitized records and late playback interruption
   assert.ok(report.incidents.some(i => i.id === "INC-104"));
   assert.ok(report.escalations.some(e => e.incidentId === "INC-104"));
   assert.equal(report.runbooksReferenced[0].id, "RB-NET-02");
-  assert.match(report.transcript[0].text, /severity one.*\[email redacted\].*\[phone redacted\]/);
+  assert.match(report.transcript[0].text, /SEV-1.*\[email redacted\].*\[phone redacted\]/);
   assert.deepEqual(report.transcript.slice(-1).map(t => [t.text, t.interrupted]), [["", true]]);
   assert.doesNotMatch(JSON.stringify(report), /ops@example|14155550199/);
   for (const section of ["Incidents", "Runbooks referenced", "Escalations dispatched", "Barge-in telemetry", "Transcript"])
@@ -317,7 +319,7 @@ test("Compatible provider streams speech before completion and assembles fragmen
   assert.equal(requests[0].stream, true);
   assert.equal(requests[0].model, "test-model");
   assert.equal(requests[1].messages.at(-1).tool_call_id, "tc1");
-  assert.equal(store.telemetry.toolCallCount, 1);
+  assert.equal(store.telemetry.toolCallCount, 0, "read-only assistant cannot change dispatch telemetry");
   assert.equal((await (await fetch(base + "/api/health")).json()).llmProvider, "custom");
 });
 

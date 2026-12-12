@@ -1,8 +1,8 @@
 FROM node:22-alpine
-ENV NODE_ENV=production PORT=8787
+ENV NODE_ENV=production PORT=8787 CUDA_VISIBLE_DEVICES=""
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean --force
 COPY server ./server
 COPY public ./public
 USER node

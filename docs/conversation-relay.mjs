@@ -1,347 +1,217 @@
-// Browser-compatible ConversationRelay session engine for SiteBridge 24/7 Judge Mirror.
-export const TOOL_DEFS = [
-  {
-    type: "function",
-    function: {
-      name: "log_incident",
-      description: "Log a new field or infrastructure incident onto the live operations board.",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        required: ["title", "site", "severity", "summary"],
-        properties: {
-          title: { type: "string" },
-          site: { type: "string" },
-          severity: { type: "string", enum: ["SEV-1", "SEV-2", "SEV-3"] },
-          summary: { type: "string" }
-        }
-      }
-    }
-  },
-  {
-    type: "function",
-    function: {
-      name: "lookup_runbook",
-      description: "Look up verified safety procedures and escalation contacts for power, network, cooling, or software incidents.",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        required: ["query"],
-        properties: { query: { type: "string" } }
-      }
-    }
-  },
-  {
-    type: "function",
-    function: {
-      name: "update_incident",
-      description: "Update severity, status, or add a field note to an existing incident.",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        required: ["incidentId"],
-        properties: {
-          incidentId: { type: "string" },
-          severity: { type: "string", enum: ["SEV-1", "SEV-2", "SEV-3"] },
-          status: { type: "string", enum: ["OPEN", "INVESTIGATING", "MITIGATED", "RESOLVED"] },
-          note: { type: "string" }
-        }
-      }
-    }
-  },
-  {
-    type: "function",
-    function: {
-      name: "dispatch_escalation",
-      description: "Page the appropriate on-call specialist by SMS and priority voice alert.",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        required: ["specialty", "message"],
-        properties: {
-          incidentId: { type: "string" },
-          specialty: { type: "string", enum: ["power", "network", "cooling", "software"] },
-          message: { type: "string" }
-        }
-      }
-    }
-  },
-  {
-    type: "function",
-    function: {
-      name: "list_active_incidents",
-      description: "Read the active incidents currently on the operations board.",
-      parameters: { type: "object", additionalProperties: false, properties: {} }
-    }
-  }
-];
+import { Dispatcher, suspicious } from "./dispatcher.mjs";
+import { parseInbound, validOutbound, sanitizeForVoice, reconcilePrefix } from "./protocol.mjs";
 
-export function buildConversationRelayTwiml({ wsUrl, welcomeGreeting, voice = "en-US-Journey-O", language = "en-US" }) {
-  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Connect>
-    <ConversationRelay url="${esc(wsUrl)}" welcomeGreeting="${esc(welcomeGreeting)}" language="${esc(language)}" voice="${esc(voice)}" ttsProvider="Google" interruptible="true" dtmfDetection="true" />
-  </Connect>
-</Response>`;
-}
+export { TOOL_DEFS } from "./dispatcher.mjs";
+export { buildConversationRelayTwiml, sanitizeForVoice } from "./protocol.mjs";
 
-export function sanitizeForVoice(text) {
-  return String(text || "")
-    .replace(/!?\[([^\]]*)\]\([^)]+\)/g, "$1")
-    .replace(/^\s*[-+]\s+/gm, "")
-    .replace(/[*_`#>]/g, "")
-    .replace(/\bSEV-1\b/gi, "severity one")
-    .replace(/\bSEV-2\b/gi, "severity two")
-    .replace(/\bSEV-3\b/gi, "severity three")
-    .replace(/\s+/g, " ")
-    .trim();
+function pause(ms, signal) {
+  if (ms <= 0) return;
+  return new Promise(resolve => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+    if (signal.aborted) done();
+  });
 }
 
 export class ConversationRelaySession {
-  constructor({ ws, store, llmProvider = null, provider = { key: null, name: "browser-relay" } }) {
-    this.ws = ws;
-    this.store = store;
-    this.provider = provider;
-    this.llmProvider = llmProvider;
+  constructor({ ws, store, llmProvider = null, mode = "twilio", legacy = false,
+    tokenDelay = 12, clock = () => performance.now(), accountSid = null }) {
+    Object.assign(this, { ws, store, llmProvider, mode, legacy, tokenDelay, clock, accountSid });
     this.callSid = null;
-    this.history = [];
-    this.activeAbort = null;
     this.turn = null;
-    this.incidentId = null;
+    this.history = [];
+    this.closed = false;
+    this.invalid = 0;
+    this.lastInstruction = "";
   }
 
   sendJson(frame) {
-    if (this.ws.readyState !== 1) return false;
+    if (this.closed || this.ws.readyState !== 1 || !validOutbound(frame)) return false;
     this.ws.send(JSON.stringify(frame));
+    this.store.wire(this.callSid, "out", frame);
     return true;
   }
 
-  speak(chunk, turn) {
-    if (turn.controller.signal.aborted) return;
-    const clean = sanitizeForVoice(chunk);
-    if (!clean) return;
-    const token = (turn.spoken ? " " : "") + clean;
-    if (!this.sendJson({ type: "text", token, last: false })) return;
-    if (!turn.spoken) {
-      turn.ttft = performance.now() - turn.start;
+  reject(reason) {
+    this.store.emit("FRAME_REJECTED", { callSid: this.callSid, reason });
+    if (++this.invalid >= 3) {
+      this.ws.close(1008, "Invalid relay protocol");
+      this.close();
+    }
+  }
+
+  sendToken(turn, token, last) {
+    if (turn.controller.signal.aborted || this.turn !== turn) return;
+    if (!this.sendJson({ type: "text", token, last })) throw new Error("Relay unavailable");
+    turn.sent += token;
+    this.call.draft = turn.sent;
+    if (turn.ttft === undefined) {
+      turn.ttft = this.clock() - turn.start;
       this.store.measure(this.callSid, "SPEAKING", { lastTtftMs: turn.ttft });
     }
-    turn.spoken += token;
   }
 
   async streamSpeech(text, turn) {
-    for (const word of sanitizeForVoice(text).split(" ")) {
-      if (turn.controller.signal.aborted) return;
-      this.speak(word, turn);
-      await new Promise(resolve => setTimeout(resolve, 20));
+    turn.planned = sanitizeForVoice(text).slice(0, 8192) || "Please repeat your update.";
+    const tokens = turn.planned.match(/ ?\S+/g);
+    for (let i = 0; i < tokens.length; i++) {
+      if (turn.controller.signal.aborted || this.turn !== turn) return;
+      const last = i === tokens.length - 1;
+      this.sendToken(turn, tokens[i], last);
+      if (!last) await pause(this.tokenDelay, turn.controller.signal);
     }
   }
 
-  activeIncident() {
-    if (this.incidentId) return this.store.incidents.find(i => i.id === this.incidentId);
-    return this.store.incidents.find(i => !["RESOLVED", "MITIGATED"].includes(i.status));
-  }
-
-  executeTool(name, args) {
-    this.store.measure(this.callSid, "TOOL_RUNNING", { increment: "toolCallCount" });
-    this.store.emit("TOOL_CALL", { callSid: this.callSid, tool: name, args });
-    let result;
-    if (name === "log_incident") {
-      result = { ok: true, incident: this.store.logIncident({ ...args, caller: this.caller, callSid: this.callSid }) };
-    } else if (name === "lookup_runbook") {
-      result = this.store.lookupRunbook(args, this.callSid);
-    } else if (name === "update_incident") {
-      result = this.store.updateIncident(args);
-    } else if (name === "dispatch_escalation") {
-      result = this.store.dispatchEscalation(args);
-    } else if (name === "list_active_incidents") {
-      result = { ok: true, incidents: this.store.getActiveIncidents() };
-    } else if (name === "verify_safety_hold") {
-      result = this.store.verifySafetyHold(this.activeIncident(), this.callSid);
-    } else {
-      result = { ok: false, reason: "Unknown tool: " + name };
-    }
-    this.incidentId = result.incident?.id || result.dispatch?.incidentId || this.incidentId;
-    this.store.emit("TOOL_RESULT", { callSid: this.callSid, tool: name, result });
-    this.store.measure(this.callSid, this.turn?.spoken ? "SPEAKING" : "THINKING");
-    return result;
-  }
-
-  interrupt(msg, received) {
+  // A final text frame only means generation finished. Playback may still
+  // be buffered at Twilio, so keep the most recent turn repairable.
+  interrupt(msg, received, source = "interrupt", frameSeq = null) {
     const turn = this.turn;
-    turn?.controller.abort();
-    this.activeAbort = null;
-    const heard = String(msg.utteranceUntilInterrupt ?? turn?.spoken ?? "").trim();
-    if (turn) {
-      this.history.length = turn.historyStart;
-      if (heard) this.history.push({ role: "assistant", content: heard + " [interrupted by caller]" });
-    }
-    const lastBargeInAbortMs = performance.now() - received;
-    if (turn?.entry) {
-      turn.entry.text = sanitizeForVoice(heard);
-      turn.entry.interrupted = true;
-    } else if (heard) {
-      this.store.appendTranscript(this.callSid, "agent", sanitizeForVoice(heard), { interrupted: true });
-    }
+    if (!turn) return;
     this.turn = null;
-    this.store.measure(this.callSid, "BARGE_IN_ABORTED", { increment: "bargeInCount", lastBargeInAbortMs });
-    this.store.recordBargeIn(this.callSid, heard);
+    turn.controller.abort();
+    const { heard, buffered, exact } = reconcilePrefix(turn.sent, msg.utteranceUntilInterrupt);
+    const unsent = turn.planned.slice(turn.sent.length);
+    this.history.length = turn.historyStart;
+    if (heard) this.history.push({ role: "assistant", content: heard });
+    this.lastInstruction = heard || turn.previous;
+    this.call.draft = "";
+    const entry = turn.entry || { at: this.store.time(), role: "agent", latencyMs: turn.ttft ?? null };
+    entry.text = heard;
+    entry.interrupted = true;
+    if (!turn.entry) this.call.transcript.push(entry);
+    const cutMs = this.clock() - received;
+    const repair = { at: this.store.time(), frameSeq, heard, buffered, unsent, discarded: buffered + unsent,
+      exact, cutMs, durationUntilInterruptMs: msg.durationUntilInterruptMs ?? null, source,
+      transcriptIndex: this.call.transcript.length - 1 };
+    this.call.repairs.push(repair);
+    this.call.bargeIns++;
+    this.store.measure(this.callSid, "BARGE_IN_ABORTED", { increment: "bargeInCount", lastBargeInAbortMs: cutMs });
+    this.store.emit("BARGE_IN", { callSid: this.callSid, utteranceUntilInterrupt: heard, ...repair });
   }
 
-  keypadReply(digit) {
-    if (digit === "1") {
-      const res = this.executeTool("dispatch_escalation", {
-        incidentId: this.activeIncident()?.id,
-        specialty: "software",
-        message: "Keypad priority one escalation triggered on call " + this.callSid
-      });
-      return `Priority keypad alert received. I have paged ${res.dispatch.to} on ${res.dispatch.incidentId}.`;
+  setup(msg) {
+    if (this.callSid || this.store.activeCalls.has(msg.callSid) ||
+        (this.accountSid && msg.accountSid !== this.accountSid)) {
+      this.ws.close(1008, "Unexpected setup");
+      this.close();
+      return;
     }
-    if (digit === "9") {
-      const res = this.executeTool("verify_safety_hold", {});
-      return res.ok ? `Safety hold verified for incident ${res.incidentId}.` : "There is no active incident to confirm.";
-    }
-    const { incidents } = this.executeTool("list_active_incidents", {});
-    return `There are currently ${incidents.length} active incidents on the board. The top item is ${incidents[0]?.id || "none"}, ${incidents[0]?.title || "all clear"}.`;
+    this.callSid = msg.callSid;
+    this.store.wire(this.callSid, "in", msg);
+    this.call = this.store.registerCall({ callSid: msg.callSid, from: msg.from, to: msg.to, mode: this.mode });
+    this.dispatch = new Dispatcher(this.store, this.call);
   }
 
   async handleMessage(raw) {
-    const received = performance.now();
-    let msg;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
-    if (!msg || typeof msg !== "object") return;
-    if (msg.type === "setup") {
-      if (this.callSid) return;
-      const sid = String(msg.callSid || crypto.randomUUID());
-      if (this.store.activeCalls.has(sid)) { this.ws.close(1008, "Call already connected"); return; }
-      this.callSid = sid;
-      this.caller = msg.from || "unknown";
-      this.store.registerCall({
-        callSid: sid,
-        from: this.caller,
-        to: msg.to,
-        mode: msg.customParameters?.mode || "browser-relay"
-      });
+    if (this.closed) return;
+    const received = this.clock();
+    const msg = parseInbound(raw, this.legacy);
+    if (!msg) return this.reject("Invalid frame");
+    if (msg.type === "setup") return this.setup(msg);
+    if (!this.callSid) return this.reject("Expected setup");
+    const seq = this.store.wire(this.callSid, "in", msg);
+    if (msg.type === "interrupt") return this.interrupt(msg, received, "interrupt", seq);
+    if (msg.type === "error") {
+      // A protocol advisory is not a playback boundary. A real disconnect
+      // will cancel the turn through close() without fabricating a caller cut.
+      this.store.emit("RELAY_ERROR", { callSid: this.callSid, description: msg.description });
       return;
     }
-    if (!this.callSid) return;
-    if (msg.type === "interrupt") return this.interrupt(msg, received);
-    const digit = String(msg.digit ?? "");
+    if (msg.type === "prompt" && !msg.last) return;
+    if (msg.type === "dtmf" && !"0123#9".includes(msg.digit)) {
+      this.store.emit("UNMAPPED_DTMF", { callSid: this.callSid, digit: msg.digit });
+      return;
+    }
+    if (this.turn && !this.turn.entry) {
+      // If a peer preempts without a boundary, assume nothing was heard.
+      this.interrupt({ utteranceUntilInterrupt: "" }, received, "preempted");
+    }
     if (msg.type === "dtmf") {
-      this.store.emit("DTMF", { callSid: this.callSid, digit });
-      if (!["0", "1", "9"].includes(digit)) return;
-    } else if (msg.type === "prompt") {
-      const utterance = String(msg.voicePrompt || "").trim();
-      if (!utterance || msg.last === false) return;
-      this.store.appendTranscript(this.callSid, "caller", utterance);
-      this.history.push({ role: "user", content: utterance });
-    } else return;
-
-    this.activeAbort?.abort();
-    const controller = new AbortController();
-    const turn = { start: received, controller, spoken: "", historyStart: this.history.length };
+      this.store.emit("DTMF", { callSid: this.callSid, digit: msg.digit });
+      this.store.appendTranscript(this.callSid, "keypad", msg.digit);
+    } else {
+      const text = msg.voicePrompt.trim();
+      this.store.appendTranscript(this.callSid, "caller", text);
+      if (!suspicious(text)) this.history.push({ role: "user", content: text });
+    }
+    const turn = {
+      start: received, controller: new AbortController(), sent: "", planned: "",
+      historyStart: this.history.length, previous: this.lastInstruction
+    };
     this.turn = turn;
-    this.activeAbort = controller;
+    const { signal } = turn.controller;
     this.store.measure(this.callSid, "THINKING", { increment: "totalTurns" });
     try {
-      if (msg.type === "dtmf") await this.streamSpeech(this.keypadReply(digit), turn);
-      else await this.generateReply(msg.voicePrompt, turn);
+      const response = msg.type === "dtmf" ? await this.dispatch.keypad(msg.digit, turn.previous)
+        : await this.dispatch.prompt(msg.voicePrompt.trim(), signal, turn.previous);
+      if (signal.aborted) return;
+      if (response.consult && this.llmProvider) {
+        await this.consult(turn, response.text);
+      } else {
+        await this.streamSpeech(response.text, turn);
+      }
+      if (signal.aborted) return;
+      this.commit(turn);
+      if (response.end) this.end("human-supervisor");
     } catch {
-      if (controller.signal.aborted) return;
-      await this.streamSpeech("I hit a temporary backend snag. Please repeat your last site update or press one to page the on-call commander.", turn);
-    } finally {
-      if (!controller.signal.aborted && this.activeAbort === controller) {
-        this.sendJson({ type: "text", token: "", last: true });
-        this.history.push({ role: "assistant", content: turn.spoken });
-        turn.entry = this.store.appendTranscript(this.callSid, "agent", turn.spoken, { latencyMs: turn.ttft });
-        this.activeAbort = null;
-        this.store.measure(this.callSid, "LISTENING");
-      }
+      if (signal.aborted || this.closed) return;
+      this.store.emit("TURN_ERROR", { callSid: this.callSid });
+      if (this.ws.readyState !== 1) return this.close();
+      if (turn.sent) this.sendToken(turn, "", true);
+      else await this.streamSpeech("I could not complete that update. Please repeat or press zero for a supervisor.", turn);
+      if (!signal.aborted) this.commit(turn);
     }
   }
 
-  async generateReply(utterance, turn) {
+  async consult(turn, fallback) {
+    // The optional remote assistant is read-only. It receives no dispatcher,
+    // store, confirmation capability, incident identifier or raw wire data.
     const signal = turn.controller.signal;
-    const executeTool = (name, args) => {
-      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-      if (!TOOL_DEFS.some(tool => tool.function.name === name)) return { ok: false, reason: "Unavailable model tool." };
-      return this.executeTool(name, args);
-    };
-    if (this.llmProvider) {
-      const reply = await this.llmProvider({ history: this.history.slice(), executeTool, signal });
-      return this.streamSpeech(reply, turn);
-    }
-    return this.streamSpeech(this.deterministicDispatch(utterance), turn);
+    let pending = "";
+    const result = await this.llmProvider({
+      history: this.history.slice(-14).map(m => ({ ...m })), signal,
+      onText: delta => {
+        if (signal.aborted || typeof delta !== "string") return;
+        pending += delta;
+        if (pending.length + turn.sent.length > 4096) throw new Error("Reply too large");
+        const tail = pending.match(/\S*$/)[0];
+        const ready = sanitizeForVoice(pending.slice(0, pending.length - tail.length));
+        pending = tail;
+        if (ready) this.sendToken(turn, (turn.sent ? " " : "") + ready, false);
+      }
+    });
+    if (signal.aborted) return;
+    if (turn.sent) {
+      const tail = sanitizeForVoice(pending);
+      this.sendToken(turn, tail ? " " + tail : "", true);
+    } else await this.streamSpeech(result || pending || fallback, turn);
   }
 
-  deterministicDispatch(utterance) {
-    const q = utterance.toLowerCase();
-    const sev = /sev[\s-]?1|critical|fire|down|outage|emergency|overload|smoke/.test(q)
-      ? "SEV-1"
-      : /sev[\s-]?3|minor|drift|cosmetic/.test(q)
-        ? "SEV-3"
-        : "SEV-2";
-    const specialty = /power|substation|breaker|generator|voltage|transformer/.test(q)
-      ? "power"
-      : /fiber|bgp|router|network|uplink|optical|switch/.test(q)
-        ? "network"
-        : /chiller|cooling|hvac|temp|water|leak|hot/.test(q)
-          ? "cooling"
-          : "software";
+  commit(turn) {
+    this.lastInstruction = turn.sent;
+    this.call.draft = "";
+    this.history.push({ role: "assistant", content: turn.sent });
+    turn.entry = this.store.appendTranscript(this.callSid, "agent", turn.sent, { latencyMs: turn.ttft });
+    this.store.measure(this.callSid, "LISTENING");
+  }
 
-    if (/runbook|procedure|steps|checklist|how do i|safety/.test(q)) {
-      const res = this.executeTool("lookup_runbook", { query: utterance });
-      if (res.ok) {
-        const rb = res.runbook;
-        return `Runbook ${rb.title}. Safety warning first: ${rb.safetyWarning} Step one: ${rb.steps[0]} Step two: ${rb.steps[1]} Say next step or ask me to page ${rb.escalationContact.split("(")[0].trim()}.`;
-      }
-      return "I did not find a matching runbook. I have procedures for power, network, cooling, and payment software incidents.";
-    }
-
-    if (/page|escalate|dispatch|call out|backup|notify/.test(q)) {
-      const idMatch = utterance.match(/INC[-\s]?(\d+)/i);
-      const res = this.executeTool("dispatch_escalation", {
-        incidentId: idMatch ? `INC-${idMatch[1]}` : this.activeIncident()?.id,
-        specialty,
-        message: utterance
-      });
-      return `Escalation dispatched. I have paged ${res.dispatch.to}, ${res.dispatch.role}, for incident ${res.dispatch.incidentId}.`;
-    }
-
-    if (/resolve|fixed|back online|restored|mitigated|close/.test(q)) {
-      const idMatch = utterance.match(/INC[-\s]?(\d+)/i);
-      const status = /mitigated/.test(q) ? "MITIGATED" : "RESOLVED";
-      const res = this.executeTool("update_incident", {
-        incidentId: idMatch ? `INC-${idMatch[1]}` : this.activeIncident()?.id,
-        status,
-        note: utterance
-      });
-      if (res.ok) return `Got it. Incident ${res.incident.id} is now marked ${status.toLowerCase()} on the operations board.`;
-      return res.reason;
-    }
-
-    if (/status|active|list|open incidents|board/.test(q)) {
-      const res = this.executeTool("list_active_incidents", {});
-      const top = res.incidents.slice(0, 2).map(i => `${i.id} at ${i.site}, ${i.severity}, ${i.status.toLowerCase()}`).join(". Next, ");
-      return `There are ${res.incidents.length} active incidents. Top item: ${top}.`;
-    }
-
-    const siteMatch = utterance.match(/(?:at|in|on)\s+([A-Za-z0-9][A-Za-z0-9\s-]{2,34}?)(?:[,.]|$|\s+(?:is|has|are|with|showing|tripped|down))/i);
-    const site = siteMatch ? siteMatch[1].trim() : "Field Site Alpha";
-    const logged = this.executeTool("log_incident", {
-      title: utterance.slice(0, 72),
-      site,
-      severity: sev,
-      summary: utterance
-    });
-    const rb = this.executeTool("lookup_runbook", { query: utterance });
-    const rbHint = rb.ok ? ` First safety check from ${rb.runbook.title}: ${rb.runbook.safetyWarning}` : "";
-    return `Logged ${logged.incident.severity} incident ${logged.incident.id} for ${logged.incident.site}.${rbHint} Should I page the on-call specialist now?`;
+  end(reason = "session-ended") {
+    if (this.closed || !this.callSid) return;
+    this.sendJson({ type: "end", handoffData: JSON.stringify({ reason, incidentId: this.call.incidentId }) });
+    this.close();
   }
 
   close() {
-    if (this.activeAbort) this.activeAbort.abort();
+    if (this.closed) return;
+    this.closed = true;
+    this.turn?.controller.abort();
+    this.turn = null;
+    if (this.call) this.call.draft = "";
     if (this.callSid) this.store.endCall(this.callSid);
   }
 }
